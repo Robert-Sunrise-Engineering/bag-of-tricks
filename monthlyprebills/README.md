@@ -88,6 +88,20 @@ state `JTD spent exceeds earned revenue by $X` when any line exceeds the thresho
 Progress and T&E alike. T&E lines also carry a line-level `Unbilled cost` flag. The totals row
 and the HTML “To bill now” tile sum the Bill Now column across the report.
 
+### Two different numbers called "unbilled"
+
+Do not confuse these when reading the outputs:
+
+| Where | What it means |
+|---|---|
+| Console/HTML **Unbilled** column and **Unbilled cost** KPI | JTD spent above earned revenue (`JtdVsEarnedTotal`) — money spent but not yet recognized as revenue |
+| `summary.csv` `UnbilledProgress` / `UnbilledTandM` columns | The project's **Bill Now** candidate split by fee type; together they equal `BillNowTotal` |
+
+Also note the **To bill now** KPI tile does *not* subtract amounts already sitting in a
+`Current Billing Invoice` — a queued draft invoice is disclosed via the structural flag in the
+Notes/Flags columns, not netted out of the tile. Read the flags before treating the tile as
+entirely new billing.
+
 ### Correctness principle
 
 Every reported figure is read from the document as printed. Earned Revenue is **never**
@@ -108,6 +122,12 @@ Each run creates `reports\<yyyy-MM-dd-HHmm>\`:
 CSVs are UTF-8 with a BOM and use invariant-culture numbers without thousands separators,
 so Excel reads them as numbers. Without `-IncludeClean`, `NO ACTION` projects are omitted
 from the CSVs and HTML; the console summary always lists every project.
+
+Because the CSVs are exception-focused by default, a run can legitimately show far fewer CSV
+rows than there are PDFs in the input folder — every PDF was still parsed. The HTML
+**Documents parsed** KPI (parsed vs. found) confirms full coverage; if you expected a missing
+project in the CSVs, re-run with `-IncludeClean` to include the clean ones rather than
+assuming a parse failure.
 
 The console output is ordered `BILL NOW → REVIEW → NO ACTION → ERROR`, followed by a totals
 row and line detail for each BILL NOW / REVIEW project.
