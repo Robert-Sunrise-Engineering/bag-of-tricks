@@ -1,0 +1,10 @@
+# Geodatabase and generated review artifacts
+scratch.gdb/
+*_backup_*.gdb/
+
+# Scratch output from name_manholes.py
+preview.csv
+preview.html
+
+# Python bytecode from local imports/tests
+__pycache__/
