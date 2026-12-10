@@ -27,6 +27,7 @@ Run with the ArcGIS Pro Python environment::
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import heapq
 import math
@@ -54,6 +55,11 @@ LOCK_HINTS = (
     "cannot access",
     "failed to open",
 )
+
+# Exception types arcpy raises for the operations used here (locks, missing
+# data, geoprocessing failures).  The entry point still catches `Exception`
+# as a last resort so any surprise failure exits cleanly.
+ARCPY_ERRORS = (RuntimeError, OSError, arcpy.ExecuteError)
 
 
 @dataclass
@@ -88,12 +94,26 @@ def describe_units(fc: str) -> tuple[str, str]:
 
 
 def read_points(fc: str, field: str) -> list[Point]:
-    """Read every feature's OID, current name and XY position."""
+    """Read every feature's OID, current name and XY position.
+
+    Features without geometry are skipped (and reported) so a null shape
+    cannot crash the run or distort the network.
+    """
     points: list[Point] = []
+    skipped = 0
     with arcpy.da.SearchCursor(fc, ["OID@", field, "SHAPE@XY"]) as cursor:
         for oid, name, xy in cursor:
+            if xy is None:
+                skipped += 1
+                continue
             x, y = xy
             points.append(Point(oid=oid, name=name, x=float(x), y=float(y)))
+    if skipped:
+        print(
+            f"warning: skipped {skipped} feature(s) with null geometry; "
+            "they will not be renamed.",
+            file=sys.stderr,
+        )
     return points
 
 
@@ -144,6 +164,7 @@ def project_on_line(
     for (x1, y1), (x2, y2) in zip(vertices, vertices[1:]):
         dx, dy = x2 - x1, y2 - y1
         segment_sq = dx * dx + dy * dy
+        segment_len = math.sqrt(segment_sq)
         if segment_sq == 0:
             t = 0.0
         else:
@@ -151,10 +172,10 @@ def project_on_line(
             t = max(0.0, min(1.0, t))
         qx, qy = x1 + t * dx, y1 + t * dy
         distance = math.hypot(px - qx, py - qy)
-        measure = along + t * math.sqrt(segment_sq)
+        measure = along + t * segment_len
         if best is None or distance < best[0]:
             best = (distance, measure)
-        along += math.sqrt(segment_sq)
+        along += segment_len
     return best if best is not None else (float("inf"), 0.0)
 
 
@@ -168,13 +189,25 @@ def build_main_graph(
     Returns an adjacency map ``oid -> {neighbour_oid: distance_along_main}``.
     """
     graph: dict[int, dict[int, float]] = {p.oid: {} for p in points}
+    # Sort points by X so each main only projects points whose X falls within
+    # its bounding box (plus tolerance) instead of every point.  This stops the
+    # common case from growing quadratically on larger networks.
+    ordered_points = sorted((p.x, p.y, p.oid) for p in points)
+    xs = [x for x, _y, _oid in ordered_points]
     for _main_oid, parts in mains:
         for vertices in parts:
+            min_x = min(v[0] for v in vertices) - tolerance
+            max_x = max(v[0] for v in vertices) + tolerance
+            min_y = min(v[1] for v in vertices) - tolerance
+            max_y = max(v[1] for v in vertices) + tolerance
             hits = []
-            for p in points:
-                distance, measure = project_on_line(p.x, p.y, vertices)
-                if distance <= tolerance:
-                    hits.append((measure, p.oid))
+            for x, y, oid in ordered_points[
+                bisect.bisect_left(xs, min_x) : bisect.bisect_right(xs, max_x)
+            ]:
+                if min_y <= y <= max_y:
+                    distance, measure = project_on_line(x, y, vertices)
+                    if distance <= tolerance:
+                        hits.append((measure, oid))
             hits.sort()
             for (measure_a, a), (measure_b, b) in zip(hits, hits[1:]):
                 if a == b:
@@ -251,80 +284,22 @@ def dfs_postorder(
     return order
 
 
-def dfs_postorder_from(
-    graph: dict[int, dict[int, float]],
-    root: int,
-    allowed: set[int],
-    first: int,
-) -> list[int]:
-    """Post-order that walks the root-to-``first`` path first.
-
-    A leaf ``first`` is emitted as the very first node while the traversal
-    still ends at ``root``.
-    """
-    parent = {root: None}
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        if node == first:
-            break
-        for neighbour in graph[node]:
-            if neighbour not in parent:
-                parent[neighbour] = node
-                stack.append(neighbour)
-
-    next_on_path: dict[int, int] = {}
-    if first in parent:
-        path = []
-        node = first
-        while node is not None:
-            path.append(node)
-            node = parent.get(node)
-        path.reverse()
-        next_on_path = {
-            path[i]: path[i + 1] for i in range(len(path) - 1)
-        }
-
-    def ordered_children(node: int) -> list[int]:
-        children = sorted(graph[node])
-        if node in next_on_path:
-            path_child = next_on_path[node]
-            children = [path_child] + [c for c in children if c != path_child]
-        return children
-
-    order: list[int] = []
-    visited = {root}
-    stack = [[root, ordered_children(root), 0]]
-    while stack:
-        node, children, index = stack[-1]
-        advanced = False
-        while index < len(children):
-            neighbour = children[index]
-            index += 1
-            if neighbour in allowed and neighbour not in visited:
-                visited.add(neighbour)
-                stack[-1][2] = index
-                stack.append([neighbour, ordered_children(neighbour), 0])
-                advanced = True
-                break
-        if not advanced:
-            stack[-1][2] = index
-            stack.pop()
-            order.append(node)
-    return order
-
-
 def order_network(
     points: list[Point],
     anchor_oids: set[int],
     graph: dict[int, dict[int, float]],
     start_oid: int,
+    distances: dict[int, float],
 ) -> list[tuple[Point, int]]:
-    """Roll numbers from ``start_oid`` through the network to the anchors.
+    """Roll numbers through the network, upstream to downstream.
 
-    The component holding the start is numbered first, from ``start_oid`` to
-    its anchor.  Other anchor-connected components follow, and components with
-    no anchor are numbered last.
+    The component holding ``start_oid`` is numbered first.  Within an
+    anchor-connected component, manholes are ordered by descending network
+    distance from the sink, so the farthest manhole comes first and the
+    sink-adjacent manhole last.  Unlike a DFS post-order — which is only a
+    topological order for a tree — this stays correct when the mains contain
+    loops.  Components with no anchor are numbered last, rooted at their
+    highest-degree manhole.
     """
     by_oid = {p.oid: p for p in points}
     components = connected_components(graph)
@@ -333,22 +308,17 @@ def order_network(
         return any(oid in anchor_oids for oid in component)
 
     def root_of(component: list[int]) -> int:
-        candidates = (
-            [oid for oid in component if oid in anchor_oids]
-            if has_anchor(component)
-            else component
-        )
-        return min(candidates, key=lambda oid: (-len(graph[oid]), oid))
+        return min(component, key=lambda oid: (-len(graph[oid]), oid))
 
-    def sequence(component: list[int], first_oid: int | None = None) -> list[int]:
-        allowed = set(component)
-        root = root_of(component)
-        if first_oid is None:
-            ordered = dfs_postorder(graph, root, allowed)
-        else:
-            ordered = dfs_postorder_from(graph, root, allowed, first_oid)
-            if not ordered or ordered[0] != first_oid:
-                ordered = [first_oid] + [o for o in ordered if o != first_oid]
+    def sequence(component: list[int]) -> list[int]:
+        if has_anchor(component):
+            # Distance from the sink decreases downstream, so descending
+            # distance is a valid flow order even when mains form loops.
+            return sorted(
+                (oid for oid in component if oid not in anchor_oids),
+                key=lambda oid: (-distances[oid], oid),
+            )
+        ordered = dfs_postorder(graph, root_of(component), set(component))
         return [oid for oid in ordered if oid not in anchor_oids]
 
     rooted = [c for c in components if has_anchor(c)]
@@ -357,10 +327,14 @@ def order_network(
     outer.sort(key=lambda c: min(c))
 
     start_component = next(c for c in rooted if start_oid in c)
-    groups: list[tuple[list[int], int]] = [
-        (sequence(start_component, first_oid=start_oid), 1)
-    ]
-    for component in [c for c in rooted if c is not start_component] + outer:
+    start_index = rooted.index(start_component)
+
+    groups: list[tuple[list[int], int]] = [(sequence(start_component), 1)]
+    for i, component in enumerate(rooted):
+        if i == start_index:
+            continue
+        groups.append((sequence(component), len(groups) + 1))
+    for component in outer:
         groups.append((sequence(component), len(groups) + 1))
 
     ordered: list[tuple[Point, int]] = []
@@ -402,6 +376,34 @@ def build_assignments(
         used.add(number)
         number += 1
     return assignments
+
+
+def roll_ends(
+    assignments: list[Assignment],
+    anchors: list[Point],
+    connected_oids: set[int],
+) -> list[tuple[int, Assignment, Point, float]]:
+    """Return ``(group, last, anchor, gap)`` for each anchor-connected roll.
+
+    ``assignments`` are already in roll order, so the final assignment of
+    each group is where that group's numbering ends — the manhole beside the
+    sink.  One entry is returned per anchor-connected component.
+    """
+    last_by_group: dict[int, Assignment] = {}
+    for assignment in assignments:
+        last_by_group[assignment.group] = assignment
+    ends: list[tuple[int, Assignment, Point, float]] = []
+    for group in sorted(last_by_group):
+        last = last_by_group[group]
+        if last.point.oid not in connected_oids:
+            continue
+        nearest = min(
+            anchors,
+            key=lambda n: math.hypot(last.point.x - n.x, last.point.y - n.y),
+        )
+        gap = math.hypot(last.point.x - nearest.x, last.point.y - nearest.y)
+        ends.append((group, last, nearest, gap))
+    return ends
 
 
 # ---------------------------------------------------------------------------
@@ -607,6 +609,12 @@ def backup_geodatabase(fc: str) -> str | None:
     destination = os.path.join(
         os.path.dirname(workspace), f"{stem}_backup_{stamp}.gdb"
     )
+    counter = 2
+    while os.path.exists(destination):
+        destination = os.path.join(
+            os.path.dirname(workspace), f"{stem}_backup_{stamp}_{counter}.gdb"
+        )
+        counter += 1
     print(f"Backing up {workspace}")
     print(f"        -> {destination}")
     shutil.copytree(
@@ -760,7 +768,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         sr_name, unit_name = describe_units(args.feature_class)
         points = read_points(args.feature_class, args.field)
-    except (RuntimeError, OSError) as exc:
+    except ARCPY_ERRORS as exc:
         return report_error("reading the feature class", exc)
 
     known_oids = {p.oid for p in points}
@@ -790,7 +798,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         mains = read_mains(mains_fc)
-    except (RuntimeError, OSError) as exc:
+    except ARCPY_ERRORS as exc:
         return report_error("reading the sewer mains", exc)
     mains_parts = [vertices for _, parts in mains for vertices in parts]
 
@@ -825,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{distances[start_oid]:.0f} {unit_name or 'units'})"
     )
 
-    ordered = order_network(points, args.anchor_oid_set, graph, start_oid)
+    ordered = order_network(points, args.anchor_oid_set, graph, start_oid, distances)
     assignments = build_assignments(ordered, existing_numbers(anchors))
     for assignment in assignments:
         if assignment.point.oid not in connected_oids:
@@ -838,7 +846,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Linear unit   : {unit_name}")
     print(
         f"Mains         : {mains_fc} "
-        f"({len(mains)} features, tolerance {args.mains_tolerance:g} ft)"
+        f"({len(mains)} features, tolerance {args.mains_tolerance:g} "
+        f"{unit_name or 'units'})"
     )
     print(f"Start         : {start_note}")
     print(
@@ -848,17 +857,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Groups        : {len(groups)}")
     print(f"Numbers in use: {sorted(existing_numbers(anchors))}")
     if assignments:
-        last = [a for a in assignments if a.point.oid in connected_oids]
-        last = last[-1] if last else assignments[-1]
-        nearest = min(
-            anchors,
-            key=lambda n: math.hypot(last.point.x - n.x, last.point.y - n.y),
-        ) if anchors else None
-        if nearest is not None:
-            gap = math.hypot(last.point.x - nearest.x, last.point.y - nearest.y)
+        for index, (_group, last, nearest, gap) in enumerate(
+            roll_ends(assignments, anchors, connected_oids)
+        ):
+            label = "Roll ends at  :" if index == 0 else "Branch ends at:"
+            anchor_name = nearest.name if nearest.name is not None else "(unnamed)"
             print(
-                f"Roll ends at  : {last.proposed} (OID {last.point.oid}, "
-                f"{gap:.0f} {unit_name or 'units'} from {nearest.name})"
+                f"{label} {last.proposed} (OID {last.point.oid}, "
+                f"{gap:.0f} {unit_name or 'units'} from {anchor_name})"
             )
 
     if assignments:
@@ -918,7 +924,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.no_backup:
                 try:
                     backup_geodatabase(args.feature_class)
-                except (OSError, RuntimeError) as exc:
+                except ARCPY_ERRORS as exc:
                     print(
                         "error: backup failed, so no names were written. "
                         "Close anything using the geodatabase and try again.",
@@ -930,7 +936,7 @@ def main(argv: list[str] | None = None) -> int:
                 written, skipped = apply_assignments(
                     args.feature_class, args.field, assignments
                 )
-            except (RuntimeError, OSError) as exc:
+            except ARCPY_ERRORS as exc:
                 return report_error("updating names", exc)
             print(f"Applied: {written} name(s) written, {skipped} skipped.")
     else:
@@ -948,4 +954,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:  # noqa: BLE001 - last-resort clean exit
+        print(f"error: unexpected failure: {exc}", file=sys.stderr)
+        sys.exit(2)

@@ -59,9 +59,11 @@ work while Pro is open, so a preview with `--report` / `--html` is always safe.
 2. Root each component at its anchor manhole (the highest-degree anchor).
 3. Choose the global start: the unnamed manhole with the greatest shortest-path
    distance from the anchors.
-4. Traverse depth-first in post-order, from the start through the network to
-   the sink. Children are visited before parents, so a junction always receives
-   a higher number than every manhole upstream of it.
+4. Order each anchor-connected component by descending network distance from
+   the sink. The farthest manhole is numbered first and the sink-adjacent
+   manhole last, so a junction always receives a higher number than every
+   manhole upstream of it — and the ordering stays correct when mains form
+   loops.
 5. Number components that contain an anchor first; number components with no
    anchor last, appending `NC` to their names.
 
@@ -94,3 +96,6 @@ After `--apply`:
   `arcpy.da.UpdateCursor`.
 - The mains contain a loop; the flow numbering remains consistent through it
   (two flow paths merge at the downstream junction).
+- If the anchor manholes sit in several disconnected networks (multiple
+  sinks), each sink's component is numbered independently and reported with a
+  `Branch ends at` line in the summary.
