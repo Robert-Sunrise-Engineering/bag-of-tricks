@@ -36,18 +36,8 @@ def main() -> int:
     graph = nm.build_main_graph(points, parts, TOLERANCE)
     distances = nm.network_distances(graph, ANCHORS)
 
-    assignable = [p for p in points if p.oid not in ANCHORS]
-    candidates = [p for p in assignable if distances[p.oid] < float("inf")]
-    start = max(candidates, key=lambda p: (distances[p.oid], -p.oid))
-    ordered = nm.order_network(points, ANCHORS, graph, start.oid, distances)
-    ordered, _nc_notes = nm.reorder_nc(ordered, distances, graph, invert)
-    assignments = nm.build_assignments(ordered, nm.existing_numbers(
-        [p for p in points if p.oid in ANCHORS]
-    ))
+    assignments, _nc_notes = nm.propose_names(points, ANCHORS, graph, distances, invert)
     name_of = {a.point.oid: a.proposed for a in assignments}
-    for a in assignments:
-        if distances[a.point.oid] == float("inf"):
-            name_of[a.point.oid] = a.proposed + nm.NC_SUFFIX
     for oid in ANCHORS:
         name_of[oid] = next(p.label for p in points if p.oid == oid)
 

@@ -123,6 +123,20 @@ def read_points(fc: str, field: str) -> list[Point]:
     return points
 
 
+def polyline_parts(geom) -> list[list[tuple[float, float]]]:
+    """Extract each part of a polyline as a list of XY vertices.
+
+    A part must hold at least two vertices to describe a segment; anything
+    shorter is dropped.
+    """
+    parts = []
+    for part in geom:
+        vertices = [(p.X, p.Y) for p in part]
+        if len(vertices) >= 2:
+            parts.append(vertices)
+    return parts
+
+
 def read_mains(fc: str) -> list[list[list[tuple[float, float]]]]:
     """Read polylines as ``[[part_vertices, ...], ...]``, one list per feature."""
     mains = []
@@ -130,11 +144,7 @@ def read_mains(fc: str) -> list[list[list[tuple[float, float]]]]:
         for (geom,) in cursor:
             if geom is None:
                 continue
-            parts = []
-            for part in geom:
-                vertices = [(p.X, p.Y) for p in part]
-                if len(vertices) >= 2:
-                    parts.append(vertices)
+            parts = polyline_parts(geom)
             if parts:
                 mains.append(parts)
     return mains
@@ -474,12 +484,12 @@ def reorder_nc(
 
 def existing_numbers(points: list[Point]) -> set[int]:
     """Integers already used by anchor names matching ``MH-<digits>``."""
-    pattern = re.compile(rf"^{re.escape(PREFIX)}(\d+)$")
+    pattern = re.compile(rf"{re.escape(PREFIX)}(\d+)")
     used: set[int] = set()
     for p in points:
         if p.name is None:
             continue
-        match = pattern.match(str(p.name).strip())
+        match = pattern.fullmatch(str(p.name).strip())
         if match:
             used.add(int(match.group(1)))
     return used
@@ -500,6 +510,33 @@ def build_assignments(
         used.add(number)
         number += 1
     return assignments
+
+
+def propose_names(
+    points: list[Point],
+    anchor_oids: set[int],
+    graph: dict[int, dict[int, float]],
+    distances: dict[int, float],
+    invert: dict[int, float | None],
+) -> tuple[list[Assignment], list[str]]:
+    """Order the network and assign names, returning (assignments, NC notes).
+
+    Shared by ``main`` and ``check_invert_flow``: start at the manhole
+    farthest from the anchors, roll through the network, reorder the
+    off-network groups by invert, assign numbers, and tag off-network names
+    with the ``NC`` suffix.
+    """
+    assignable = [p for p in points if p.oid not in anchor_oids]
+    candidates = [p for p in assignable if distances[p.oid] < float("inf")]
+    start = max(candidates, key=lambda p: (distances[p.oid], -p.oid))
+    ordered = order_network(points, anchor_oids, graph, start.oid, distances)
+    ordered, nc_notes = reorder_nc(ordered, distances, graph, invert)
+    anchors = [p for p in points if p.oid in anchor_oids]
+    assignments = build_assignments(ordered, existing_numbers(anchors))
+    for assignment in assignments:
+        if math.isinf(distances[assignment.point.oid]):
+            assignment.proposed += NC_SUFFIX
+    return assignments, nc_notes
 
 
 def roll_ends(
@@ -675,7 +712,7 @@ def write_html(
     parts.append("</svg>")
 
     sr_name, unit_label = units
-    groups =len({a.group for a in assignments})
+    groups = len({a.group for a in assignments})
     document = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -970,14 +1007,9 @@ def main(argv: list[str] | None = None) -> int:
         f"{distances[start_oid]:.0f} {unit_label})"
     )
 
-    ordered = order_network(points, args.anchor_oid_set, graph, start_oid, distances)
-    ordered, nc_notes = reorder_nc(ordered, distances, graph, invert)
-    assignments = build_assignments(ordered, existing_numbers(anchors))
-    # A manhole with no network distance from the anchors is outside every
-    # anchor-connected network.
-    for assignment in assignments:
-        if math.isinf(distances[assignment.point.oid]):
-            assignment.proposed += NC_SUFFIX
+    assignments, nc_notes = propose_names(
+        points, args.anchor_oid_set, graph, distances, invert
+    )
 
     groups = {assignment.group for assignment in assignments}
     print(f"Feature class : {args.feature_class}")

@@ -43,11 +43,7 @@ def read_mains_with_oid(fc: str) -> list[tuple[int, str | None, list[list[tuple[
             oid, fid, geom = row[0], row[1] if extra else None, row[-1]
             if geom is None:
                 continue
-            parts = []
-            for part in geom:
-                vertices = [(p.X, p.Y) for p in part]
-                if len(vertices) >= 2:
-                    parts.append(vertices)
+            parts = nm.polyline_parts(geom)
             if parts:
                 mains.append((oid, fid, parts))
     return mains
@@ -88,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: feature class not found: {args.feature_class}", file=sys.stderr)
         return 2
 
-    points = nm.read_points(args.feature_class, "SSMHNAME")
+    points = nm.read_points(args.feature_class, nm.DEFAULT_FIELD)
     invert = nm.read_inverts(args.feature_class, nm.DEFAULT_INVERT_FIELD)
 
     mains_fc = args.mains or nm.find_companion_mains(args.feature_class)
