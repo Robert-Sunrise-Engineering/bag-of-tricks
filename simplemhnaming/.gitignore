@@ -7,6 +7,10 @@ rows_preview.csv
 rows_preview.html
 east_preview.csv
 east_preview.html
+network_preview.csv
+network_preview.html
+network87_preview.csv
+network87_preview.html
 
 # Python bytecode from local imports/tests
 __pycache__/

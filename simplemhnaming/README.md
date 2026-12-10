@@ -34,7 +34,10 @@ Options:
 | `--row-height` | `200` | Row (band) height, in the feature class's linear unit |
 | `--prefix` | `MH-` | Prefix before the number |
 | `--digits` | `3` | Zero-pad width (`MH-001`); wider numbers simply widen |
-| `--order` | `rows` | `rows` = north-to-south bands; `east` = nearest eastern step (see below) |
+| `--order` | `rows` | `rows` = north-to-south bands; `east` = nearest eastern step; `network` = follow the sewer mains |
+| `--mains FEATURE_CLASS` | auto | Main-line class for `network` order and the HTML overlay; auto-detects `SewerGravityMains` / `SewerMains` |
+| `--mains-tolerance` | `10` | Distance within which a manhole counts as being on a main |
+| `--start-oid OID` | – | With `--order network`, make this manhole `MH-001` |
 | `--report CSV` | – | Write the full OID → name mapping |
 | `--html HTML` | – | Write a labeled SVG scatter preview |
 | `--apply` | off | Write the proposed names |
@@ -79,6 +82,50 @@ latitude bands, and typically produces fewer, longer passes than `rows`.
 
 In east mode the HTML preview omits the latitude bands; the numbered labels show
 the order directly.
+
+### Network mode (`--order network`)
+
+This mode uses the sewer mains so consecutive numbers run along the pipes and
+the highest numbers finish at the manholes that already have names.
+
+1. Build a graph from the main lines: every manhole within `--mains-tolerance`
+   of a main is attached to it, and consecutive manholes along the same main are
+   linked, weighted by distance along the main.
+2. Root the network at the already-named manholes (`MH-300` / `MH-301` here).
+3. Traverse each connected component depth-first in post-order. Outer branches
+   are numbered first and the traversal root is last, so the sequence always
+   converges on the existing names.
+4. Components that are not connected to the existing names are numbered first,
+   so they occupy the low numbers and the high end stays next to the existing
+   names.
+
+With this dataset the main network contains 100 manholes. `MH-106` lands on
+OID 55, 401 ft from `MH-300`; 76% of consecutive numbers share a main, and the
+final run (`MH-099` … `MH-106`) walks continuously into `MH-300` / `MH-301`.
+The eight off-network manholes take `MH-001` … `MH-008`.
+
+```powershell
+& $py .\name_manholes.py "....\scratch.gdb\SewerManholes" `
+  --order network --report network_preview.csv --html network_preview.html
+```
+
+The HTML preview draws the mains beneath the numbered manholes, so the roll is
+easy to check. A pure distance-based sort (not implemented) would put the
+closest manholes on the highest numbers but jump randomly between branches
+rather than following the pipes.
+
+Use `--start-oid` to choose where the roll begins. The start manhole becomes
+`MH-001`; its opening run along the mains is kept contiguous, the off-network
+manholes follow, and the rest of the network then rolls on to the existing
+names. For example:
+
+```powershell
+& $py .\name_manholes.py "....\scratch.gdb\SewerManholes" `
+  --order network --start-oid 87 --report network87_preview.csv --html network87_preview.html
+```
+
+With the sample data this gives `MH-001` = OID 87 and the opening run
+87 → 88 → 89 → 90 → 91 → 28 → 27 → 26 → 25 → 24.
 
 ## Example output
 

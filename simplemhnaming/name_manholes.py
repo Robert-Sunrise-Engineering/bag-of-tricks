@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import os
 import re
 import shutil
@@ -132,6 +133,288 @@ def order_east(points: list[Point]) -> list[tuple[Point, int]]:
             ordered.append((nxt, pass_number))
             current = nxt
         pass_number += 1
+    return ordered
+
+
+# ---------------------------------------------------------------------------
+# Sewer-main network ordering
+# ---------------------------------------------------------------------------
+
+
+def read_mains(fc: str) -> list[tuple[int, list[list[tuple[float, float]]]]]:
+    """Read polylines as ``(main_oid, [part_vertices, ...])``."""
+    mains = []
+    with arcpy.da.SearchCursor(fc, ["OID@", "SHAPE@"]) as cursor:
+        for oid, geom in cursor:
+            if geom is None:
+                continue
+            parts = []
+            for part in geom:
+                vertices = [(p.X, p.Y) for p in part]
+                if len(vertices) >= 2:
+                    parts.append(vertices)
+            if parts:
+                mains.append((oid, parts))
+    return mains
+
+
+def find_companion_mains(fc: str) -> str | None:
+    """Look for a conventional gravity-mains feature class beside ``fc``."""
+    workspace = arcpy.Describe(fc).path
+    previous = arcpy.env.workspace
+    try:
+        arcpy.env.workspace = workspace
+        names = arcpy.ListFeatureClasses() or []
+    finally:
+        arcpy.env.workspace = previous
+    for wanted in ("SewerGravityMains", "SewerMains"):
+        for name in names:
+            if name.lower() == wanted.lower():
+                return os.path.join(workspace, name)
+    return None
+
+
+def project_on_line(
+    px: float, py: float, vertices: list[tuple[float, float]]
+) -> tuple[float, float]:
+    """Return ``(distance, distance_along)`` from a point to a polyline."""
+    best = None
+    along = 0.0
+    for (x1, y1), (x2, y2) in zip(vertices, vertices[1:]):
+        dx, dy = x2 - x1, y2 - y1
+        segment_sq = dx * dx + dy * dy
+        if segment_sq == 0:
+            t = 0.0
+        else:
+            t = ((px - x1) * dx + (py - y1) * dy) / segment_sq
+            t = max(0.0, min(1.0, t))
+        qx, qy = x1 + t * dx, y1 + t * dy
+        distance = math.hypot(px - qx, py - qy)
+        measure = along + t * math.sqrt(segment_sq)
+        if best is None or distance < best[0]:
+            best = (distance, measure)
+        along += math.sqrt(segment_sq)
+    return best if best is not None else (float("inf"), 0.0)
+
+
+def build_main_graph(
+    points: list[Point],
+    mains: list[tuple[int, list[list[tuple[float, float]]]]],
+    tolerance: float,
+) -> dict[int, dict[int, float]]:
+    """Connect manholes that are consecutive along the same main.
+
+    Returns an adjacency map ``oid -> {neighbour_oid: distance_along_main}``.
+    """
+    graph: dict[int, dict[int, float]] = {p.oid: {} for p in points}
+    for _main_oid, parts in mains:
+        for vertices in parts:
+            hits = []
+            for p in points:
+                distance, measure = project_on_line(p.x, p.y, vertices)
+                if distance <= tolerance:
+                    hits.append((measure, p.oid))
+            hits.sort()
+            for (measure_a, a), (measure_b, b) in zip(hits, hits[1:]):
+                if a == b:
+                    continue
+                weight = abs(measure_b - measure_a)
+                if b not in graph[a] or weight < graph[a][b]:
+                    graph[a][b] = weight
+                    graph[b][a] = weight
+    return graph
+
+
+def connected_components(graph: dict[int, dict[int, float]]) -> list[list[int]]:
+    seen: set[int] = set()
+    components: list[list[int]] = []
+    for start in sorted(graph):
+        if start in seen:
+            continue
+        seen.add(start)
+        stack = [start]
+        component = []
+        while stack:
+            node = stack.pop()
+            component.append(node)
+            for neighbour in graph[node]:
+                if neighbour not in seen:
+                    seen.add(neighbour)
+                    stack.append(neighbour)
+        components.append(sorted(component))
+    return components
+
+
+def dfs_postorder(
+    graph: dict[int, dict[int, float]], start: int, allowed: set[int]
+) -> list[int]:
+    """Depth-first post-order: children before parents, root last."""
+    order: list[int] = []
+    visited = {start}
+    stack = [(start, iter(sorted(graph[start])))]
+    while stack:
+        node, neighbours = stack[-1]
+        advanced = False
+        for neighbour in neighbours:
+            if neighbour in allowed and neighbour not in visited:
+                visited.add(neighbour)
+                stack.append((neighbour, iter(sorted(graph[neighbour]))))
+                advanced = True
+                break
+        if not advanced:
+            stack.pop()
+            order.append(node)
+    return order
+
+
+def dfs_postorder_from(
+    graph: dict[int, dict[int, float]],
+    root: int,
+    allowed: set[int],
+    first: int,
+) -> list[int]:
+    """Post-order that walks the root-to-``first`` path first.
+
+    Because ``first`` is reached before any side branch, a leaf ``first`` is
+    emitted as the very first node while the traversal still ends at ``root``.
+    """
+    parent = {root: None}
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node == first:
+            break
+        for neighbour in graph[node]:
+            if neighbour not in parent:
+                parent[neighbour] = node
+                stack.append(neighbour)
+
+    next_on_path: dict[int, int] = {}
+    if first in parent:
+        path = []
+        node = first
+        while node is not None:
+            path.append(node)
+            node = parent.get(node)
+        path.reverse()
+        next_on_path = {
+            path[i]: path[i + 1] for i in range(len(path) - 1)
+        }
+
+    def ordered_children(node: int) -> list[int]:
+        children = sorted(graph[node])
+        if node in next_on_path:
+            path_child = next_on_path[node]
+            children = [path_child] + [c for c in children if c != path_child]
+        return children
+
+    order: list[int] = []
+    visited = {root}
+    stack = [[root, ordered_children(root), 0]]
+    while stack:
+        node, children, index = stack[-1]
+        advanced = False
+        while index < len(children):
+            neighbour = children[index]
+            index += 1
+            if neighbour in allowed and neighbour not in visited:
+                visited.add(neighbour)
+                stack[-1][2] = index
+                stack.append([neighbour, ordered_children(neighbour), 0])
+                advanced = True
+                break
+        if not advanced:
+            stack[-1][2] = index
+            stack.pop()
+            order.append(node)
+    return order
+
+
+def order_network(
+    points: list[Point],
+    named_oids: set[int],
+    graph: dict[int, dict[int, float]],
+    start_oid: int | None = None,
+) -> list[tuple[Point, int]]:
+    """Roll numbers along the mains so the highest numbers end at the named ones.
+
+    Each connected component is traversed depth-first in post-order, so a
+    component is numbered from its outer branches inward and its traversal
+    root is last.  Components that do not contain an existing name are
+    numbered first; the component(s) holding the existing names come last and
+    therefore receive the highest numbers.
+
+    When ``start_oid`` is given, the component holding it is numbered first
+    with that manhole as its first stop.  The opening contiguous run is kept
+    together, the off-network components follow, and the rest of the network
+    then rolls on to the existing names.
+    """
+    by_oid = {p.oid: p for p in points}
+    components = connected_components(graph)
+
+    def has_named(component: list[int]) -> bool:
+        return any(oid in named_oids for oid in component)
+
+    def root_of(component: list[int]) -> int:
+        candidates = (
+            [oid for oid in component if oid in named_oids]
+            if has_named(component)
+            else component
+        )
+        return min(candidates, key=lambda oid: (-len(graph[oid]), oid))
+
+    def sequence(component: list[int], first_oid: int | None = None) -> list[int]:
+        allowed = set(component)
+        root = root_of(component)
+        if first_oid is None:
+            ordered = dfs_postorder(graph, root, allowed)
+        else:
+            ordered = dfs_postorder_from(graph, root, allowed, first_oid)
+            if not ordered or ordered[0] != first_oid:
+                ordered = [first_oid] + [o for o in ordered if o != first_oid]
+        return [oid for oid in ordered if oid not in named_oids]
+
+    outer = [c for c in components if not has_named(c)]
+    rooted = [c for c in components if has_named(c)]
+    outer.sort(key=lambda c: min(c))
+    rooted.sort(key=lambda c: -len(c))
+
+    groups: list[tuple[list[int], int]] = []
+    if start_oid is None:
+        for index, component in enumerate(outer + rooted):
+            groups.append((sequence(component), index + 1))
+    else:
+        start_component = next(c for c in components if start_oid in c)
+        other_outer = [c for c in outer if c is not start_component]
+        other_rooted = [c for c in rooted if c is not start_component]
+        other = other_outer + other_rooted
+
+        if has_named(start_component):
+            start_sequence = sequence(start_component, first_oid=start_oid)
+            # Keep the opening network run together.
+            prefix: list[int] = []
+            for index, oid in enumerate(start_sequence):
+                if index == 0 or oid in graph[start_sequence[index - 1]]:
+                    prefix.append(oid)
+                else:
+                    break
+            rest = start_sequence[len(prefix):]
+            groups.append((prefix, 1))
+            group = 2
+            for component in other:
+                groups.append((sequence(component), group))
+                group += 1
+            groups.append((rest, group))
+        else:
+            groups.append((sequence(start_component, first_oid=start_oid), 1))
+            group = 2
+            for component in other:
+                groups.append((sequence(component), group))
+                group += 1
+
+    ordered: list[tuple[Point, int]] = []
+    for group_sequence, group in groups:
+        ordered.extend((by_oid[oid], group) for oid in group_sequence)
     return ordered
 
 
@@ -316,6 +599,7 @@ def write_html(
     already_named: list[Point],
     layout_note: str = "",
     show_bands: bool = True,
+    mains_parts: list[list[tuple[float, float]]] | None = None,
 ) -> None:
     """Write a small labeled SVG scatter so numbering can be eyeballed."""
     if not points:
@@ -324,6 +608,10 @@ def write_html(
 
     xs = [p.x for p in points]
     ys = [p.y for p in points]
+    if mains_parts:
+        for vertices in mains_parts:
+            xs.extend(v[0] for v in vertices)
+            ys.extend(v[1] for v in vertices)
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
     span_x = max(max_x - min_x, 1.0)
@@ -352,6 +640,17 @@ def write_html(
     parts.append(
         f'<rect x="0" y="0" width="{width:.1f}" height="{height:.1f}" fill="#ffffff"/>'
     )
+
+    if mains_parts:
+        for vertices in mains_parts:
+            commands = " ".join(
+                f"{'M' if i == 0 else 'L'}{sx(x):.1f},{sy(y):.1f}"
+                for i, (x, y) in enumerate(vertices)
+            )
+            parts.append(
+                f'<path d="{commands}" fill="none" stroke="#aebbc8" '
+                f'stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>'
+            )
 
     # Alternating bands show how the rows were cut.
     rows: dict[int, list[Point]] = {}
@@ -411,6 +710,13 @@ def write_html(
     already_count = len(already_named)
     missing_count = len(assignments)
     row_count = len(rows)
+    mains_legend = (
+        '<li><span style="display:inline-block;width:16px;height:2px;'
+        'background:#aebbc8;margin-right:6px;vertical-align:3px"></span>'
+        "sewer main</li>"
+        if mains_parts
+        else ""
+    )
 
     document = f"""<!doctype html>
 <html lang="en">
@@ -441,6 +747,7 @@ def write_html(
 <ul class="legend">
   <li><span class="swatch" style="background:#1f6fb2"></span>proposed name ({missing_count})</li>
   <li><span class="swatch" style="background:#d97706;width:13px;height:13px"></span>already named, unchanged ({already_count})</li>
+  {mains_legend}
 </ul>
 <div class="grid">
 {chr(10).join(parts)}
@@ -449,7 +756,7 @@ def write_html(
   <tr><td class="label">Examined</td><td>{len(points)}</td></tr>
   <tr><td class="label">Missing</td><td>{missing_count}</td></tr>
   <tr><td class="label">Already named</td><td>{already_count}</td></tr>
-  <tr><td class="label">Rows</td><td>{row_count}</td></tr>
+  <tr><td class="label">Groups</td><td>{row_count}</td></tr>
 </table>
 </body>
 </html>
@@ -500,12 +807,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--order",
-        choices=("rows", "east"),
+        choices=("rows", "east", "network"),
         default="rows",
         help=(
             "rows: north-to-south bands, west-to-east inside a band. "
             "east: each pass starts at the northernmost remaining manhole "
-            "and steps to its nearest unvisited manhole to the east"
+            "and steps to its nearest unvisited manhole to the east. "
+            "network: follow the sewer mains, ending at the existing names"
+        ),
+    )
+    parser.add_argument(
+        "--mains",
+        metavar="FEATURE_CLASS",
+        help=(
+            "Sewer-main line feature class for --order network and the HTML "
+            "overlay; auto-detected as SewerGravityMains/SewerMains if omitted"
+        ),
+    )
+    parser.add_argument(
+        "--mains-tolerance",
+        type=float,
+        default=10.0,
+        help="Distance within which a manhole is considered on a main",
+    )
+    parser.add_argument(
+        "--start-oid",
+        type=int,
+        default=None,
+        help=(
+            "With --order network, make this manhole OID the first numbered "
+            "manhole (MH-001); the roll still ends at the existing names"
         ),
     )
     parser.add_argument(
@@ -523,6 +854,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--row-height must be a positive number")
     if args.digits < 1:
         parser.error("--digits must be at least 1")
+    if args.mains_tolerance <= 0:
+        parser.error("--mains-tolerance must be a positive number")
+    if args.start_oid is not None and args.order != "network":
+        parser.error("--start-oid requires --order network")
     return args
 
 
@@ -565,15 +900,63 @@ def main(argv: list[str] | None = None) -> int:
     missing = [p for p in points if is_missing(p.name)]
     already_named = [p for p in points if not is_missing(p.name)]
 
+    mains_fc = None
+    mains = []
+    mains_parts: list[list[tuple[float, float]]] = []
+    if args.order == "network" or args.mains:
+        mains_fc = args.mains or find_companion_mains(args.feature_class)
+        if args.order == "network" and not mains_fc:
+            print(
+                "error: --order network needs a sewer-main feature class; "
+                "pass --mains <feature_class>",
+                file=sys.stderr,
+            )
+            return 2
+        if mains_fc:
+            if not arcpy.Exists(mains_fc):
+                print(f"error: mains feature class not found: {mains_fc}", file=sys.stderr)
+                return 2
+            try:
+                mains = read_mains(mains_fc)
+            except (RuntimeError, OSError) as exc:
+                return report_error("reading the sewer mains", exc)
+            mains_parts = [vertices for _, parts in mains for vertices in parts]
+
     used = existing_numbers(points, args.prefix)
-    if args.order == "east":
+    named_oids = {p.oid for p in already_named}
+    if args.start_oid is not None and missing:
+        if args.start_oid not in {p.oid for p in points}:
+            print(
+                f"error: --start-oid {args.start_oid} is not a manhole in "
+                f"{args.feature_class}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.start_oid in named_oids:
+            print(
+                f"error: --start-oid {args.start_oid} already has a name "
+                f"({next(p.name for p in already_named if p.oid == args.start_oid)!r})",
+                file=sys.stderr,
+            )
+            return 2
+    if args.order == "network":
+        graph = build_main_graph(points, mains, args.mains_tolerance)
+        if not any(graph.values()):
+            print(
+                "error: no manholes were matched to the sewer mains; "
+                "try a larger --mains-tolerance",
+                file=sys.stderr,
+            )
+            return 2
+        ordered = order_network(points, named_oids, graph, args.start_oid)
+    elif args.order == "east":
         ordered = order_east(missing)
     else:
         ordered = order_missing(missing, args.row_height)
     assignments = build_assignments(ordered, used, args.prefix, args.digits)
 
     row_numbers = {row for _, row in ordered}
-    pass_word = "Passes" if args.order == "east" else "Rows"
+    pass_word = {"rows": "Rows", "east": "Passes", "network": "Groups"}[args.order]
 
     print(f"Feature class : {args.feature_class}")
     print(f"Field         : {args.field}")
@@ -582,12 +965,28 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Order         : {args.order}")
     if args.order == "rows":
         print(f"Row height    : {args.row_height:g} {unit_name}")
+    if mains_fc:
+        print(
+            f"Mains         : {mains_fc} "
+            f"({len(mains)} features, tolerance {args.mains_tolerance:g} ft)"
+        )
     print(
         f"Points        : {len(points)} examined, {len(missing)} missing, "
         f"{len(already_named)} already named"
     )
     print(f"{pass_word:<13} : {len(row_numbers)}")
     print(f"Numbers in use: {sorted(used)}")
+    if args.order == "network" and assignments and already_named:
+        last = assignments[-1]
+        nearest = min(
+            already_named,
+            key=lambda n: math.hypot(last.point.x - n.x, last.point.y - n.y),
+        )
+        gap = math.hypot(last.point.x - nearest.x, last.point.y - nearest.y)
+        print(
+            f"Roll ends at  : {last.proposed} (OID {last.point.oid}, "
+            f"{gap:.0f} {unit_name or 'units'} from {nearest.name})"
+        )
 
     if assignments:
         print()
@@ -596,7 +995,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.apply
             else "Numbering proposal"
         )
-        group_word = "Pass" if args.order == "east" else "Row"
+        group_word = {"rows": "Row", "east": "Pass", "network": "Grp"}[args.order]
         header = (
             f"{'OID':>6}  {'Current':<12}  {'Proposed':<12}  "
             f"{'X':>16}  {'Y':>16}  {group_word:>4}"
@@ -624,7 +1023,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.report:
         write_report(args.report, assignments, already_named)
     if args.html_path:
-        if args.order == "east":
+        if args.order == "network":
+            layout_note = (
+                "sewer-main network; higher numbers approach the existing names"
+            )
+        elif args.order == "east":
             layout_note = "nearest eastern step, north-anchored passes"
         else:
             layout_note = (
@@ -643,6 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
                 already_named,
                 layout_note=layout_note,
                 show_bands=(args.order == "rows"),
+                mains_parts=mains_parts or None,
             )
         except OSError as exc:
             print(f"warning: could not write HTML preview: {exc}", file=sys.stderr)
