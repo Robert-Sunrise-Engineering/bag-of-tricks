@@ -2,19 +2,9 @@
 scratch.gdb/
 *_backup_*.gdb/
 
-# Scratch output from name_manholes.py
-rows_preview.csv
-rows_preview.html
-east_preview.csv
-east_preview.html
-network_preview.csv
-network_preview.html
-network87_preview.csv
-network87_preview.html
+# Current mapping preview
 farthest_preview.csv
 farthest_preview.html
-renumber_preview.csv
-renumber_preview.html
 
-# Python bytecode from local imports/tests
+# Python bytecode
 __pycache__/
