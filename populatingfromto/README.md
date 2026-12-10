@@ -84,6 +84,12 @@ whose from-invert is lower than its to-invert is reported as `reversal` and
 its SLOPE is left blank rather than writing a negative grade. Missing
 endpoint names, inverts or depths are reported and left blank.
 
+`INVERT1HIGHELEV` is a single manhole invert: it equals `RIMELEV − DEPTH/12`
+exactly on every populated record. `UPELEV`, `DOWNELEV` and `SLOPE` are
+therefore **manhole-to-manhole reference approximations**, not per-pipe
+surveyed inverts. A manhole with two or more pipes can have a different
+invert for each pipe; those per-pipe values are not in the geodatabase.
+
 ```powershell
 $py = "C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe"
 
@@ -104,15 +110,55 @@ GPSDATE_Existing, GPSDATE_New, Status`.
 Exit codes match `populate_from_to.py`: `1` when a reversal or conflict needs
 review.
 
+## Manhole FLOWDIR
+
+`populate_flowdir.py` fills blank `FLOWDIR` from the connected pipe network:
+
+- one pipe direction at the manhole → that direction
+- several pipes → the direction of the single neighbour whose
+  `INVERT1HIGHELEV` is lower (the downhill/outgoing pipe)
+- no pipe, no lower neighbour (sump), or multiple downhill directions →
+  left blank and reported
+
+Existing values are never overwritten. The rule agrees with 76 of 77
+populated multi-pipe cases; a disagreement is reported as `conflict`.
+
+```powershell
+& $py .\populate_flowdir.py scratch.gdb\SewerManholes --report flowdir_dry.csv
+& $py .\populate_flowdir.py scratch.gdb\SewerManholes --apply
+```
+
+On this dataset it filled 23 of 29 blanks. Six remain blank: four manholes
+with no connected pipe (`MH-099NC`, `MH-100NC`, `MH-105NC`, `MH-106NC`), one
+sump (`MH-078`), and one split with two downhill directions (`MH-028`).
+
+## Manhole inverts and flow summary
+
+`INVERT2`, `INVERT3` and `INVERTOUTELEV` are **not calculated**. The
+geodatabase contains one invert per manhole (`INVERT1HIGHELEV`), so every
+connected pipe end at a manhole necessarily carries the same elevation.
+There is no independent per-pipe invert to recover. The only exceptions are
+four free-text `COMMENTNOTES` entries that give an outgoing depth
+(`MH-008`, `MH-052`, `MH-078`, `MH-086`); those can be converted manually
+with `RIMELEV − depth/12`. `MH-090`'s populated `INVERTOUTELEV = 82.9` is
+actually its depth (83.0 in), not an elevation.
+
+`SUMFLOW` is also left blank: there is no flow value in the database. A
+Manning full-flow capacity could be accumulated through the invert-directed
+network, but that is a hydraulic model, not a derivation from existing flow
+measurements.
+
 ## Tests
 
 ```powershell
 & $py .\test_populate_from_to.py
 & $py .\test_populate_group2.py
+& $py .\test_populate_flowdir.py
 ```
 
 Pure-Python checks for the matching, blank handling, per-end planning and
 endpoint selection; `arcpy` is stubbed in memory so ArcGIS Pro is not
 needed. `test_populate_group2.py` covers the slope/depth/elevation planning
-and GPS date rules. Bare `python` on this machine is the Windows Store stub —
-use the ArcGIS Pro interpreter path above.
+and GPS date rules; `test_populate_flowdir.py` covers the compass and
+downhill-direction rules. Bare `python` on this machine is the Windows Store
+stub — use the ArcGIS Pro interpreter path above.
