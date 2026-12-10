@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import heapq
 import math
 import os
 import re
@@ -245,6 +246,29 @@ def connected_components(graph: dict[int, dict[int, float]]) -> list[list[int]]:
     return components
 
 
+def network_distances(
+    graph: dict[int, dict[int, float]], sources: set[int]
+) -> dict[int, float]:
+    """Shortest network distance from any source node to every node."""
+    infinity = float("inf")
+    distance = {oid: infinity for oid in graph}
+    queue = []
+    for source in sources:
+        if source in graph:
+            distance[source] = 0.0
+            heapq.heappush(queue, (0.0, source))
+    while queue:
+        d, node = heapq.heappop(queue)
+        if d > distance[node]:
+            continue
+        for neighbour, weight in graph[node].items():
+            candidate = d + weight
+            if candidate < distance[neighbour] - 1e-9:
+                distance[neighbour] = candidate
+                heapq.heappush(queue, (candidate, neighbour))
+    return distance
+
+
 def dfs_postorder(
     graph: dict[int, dict[int, float]], start: int, allowed: set[int]
 ) -> list[int]:
@@ -335,6 +359,7 @@ def order_network(
     named_oids: set[int],
     graph: dict[int, dict[int, float]],
     start_oid: int | None = None,
+    disconnected_last: bool = False,
 ) -> list[tuple[Point, int]]:
     """Roll numbers along the mains so the highest numbers end at the named ones.
 
@@ -345,9 +370,11 @@ def order_network(
     therefore receive the highest numbers.
 
     When ``start_oid`` is given, the component holding it is numbered first
-    with that manhole as its first stop.  The opening contiguous run is kept
-    together, the off-network components follow, and the rest of the network
-    then rolls on to the existing names.
+    with that manhole as its first stop.  By default the opening contiguous run
+    is kept together, the off-network components follow, and the rest of the
+    network then rolls on to the existing names.  With ``disconnected_last``
+    the whole connected network is numbered first and the off-network
+    components are placed at the very end (pair this with ``--nc-suffix``).
     """
     by_oid = {p.oid: p for p in points}
     components = connected_components(graph)
@@ -380,7 +407,24 @@ def order_network(
     rooted.sort(key=lambda c: -len(c))
 
     groups: list[tuple[list[int], int]] = []
-    if start_oid is None:
+    if disconnected_last:
+        if start_oid is None:
+            for index, component in enumerate(rooted + outer):
+                groups.append((sequence(component), index + 1))
+        else:
+            start_component = next(c for c in components if start_oid in c)
+            if not has_named(start_component):
+                raise ValueError(
+                    "--start-oid must be on the connected main network when "
+                    "--disconnected-last is used"
+                )
+            groups.append((sequence(start_component, first_oid=start_oid), 1))
+            group = 2
+            remaining = [c for c in rooted if c is not start_component] + outer
+            for component in remaining:
+                groups.append((sequence(component), group))
+                group += 1
+    elif start_oid is None:
         for index, component in enumerate(outer + rooted):
             groups.append((sequence(component), index + 1))
     else:
@@ -499,13 +543,16 @@ def backup_geodatabase(fc: str) -> str | None:
 
 
 def apply_assignments(
-    fc: str, field: str, assignments: list[Assignment]
+    fc: str,
+    field: str,
+    assignments: list[Assignment],
+    force: bool = False,
 ) -> tuple[int, int]:
-    """Write proposed names where the current value is still missing.
+    """Write proposed names.
 
-    Returns ``(written, skipped)``.  A row is skipped if it already has a
-    non-blank name by the time the update runs, so a re-run cannot duplicate
-    names or overwrite work done in the meantime.
+    By default only rows whose current value is missing are written, so a
+    re-run cannot duplicate names or overwrite work done in the meantime.  With
+    ``force`` every assigned row is written (used by ``--renumber``).
 
     This feature class must be updated inside an edit session, so one is
     opened around the cursor.  Edits are saved only when the whole update
@@ -528,11 +575,11 @@ def apply_assignments(
                 oid, current = row
                 if oid not in proposed_by_oid:
                     continue
-                if is_missing(current):
+                if force or is_missing(current):
                     row[1] = proposed_by_oid[oid]
                     cursor.updateRow(row)
                     written += 1
-                else:
+                elif current != proposed_by_oid[oid]:
                     skipped += 1
         editor.stopOperation()
         operation_started = False
@@ -754,7 +801,7 @@ def write_html(
 </div>
 <table>
   <tr><td class="label">Examined</td><td>{len(points)}</td></tr>
-  <tr><td class="label">Missing</td><td>{missing_count}</td></tr>
+  <tr><td class="label">Proposed</td><td>{missing_count}</td></tr>
   <tr><td class="label">Already named</td><td>{already_count}</td></tr>
   <tr><td class="label">Groups</td><td>{row_count}</td></tr>
 </table>
@@ -832,12 +879,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--start-oid",
-        type=int,
+        type=str,
         default=None,
         help=(
             "With --order network, make this manhole OID the first numbered "
-            "manhole (MH-001); the roll still ends at the existing names"
+            "manhole (MH-001), or use 'farthest' for the manhole with the "
+            "greatest network distance from the existing names (the sink)"
         ),
+    )
+    parser.add_argument(
+        "--disconnected-last",
+        action="store_true",
+        help=(
+            "With --order network, number the connected network first and put "
+            "the off-network components at the end"
+        ),
+    )
+    parser.add_argument(
+        "--nc-suffix",
+        default="",
+        metavar="SUFFIX",
+        help=(
+            "Suffix appended to names on off-network components (for example "
+            "NC gives MH-099NC); implies nothing about their order"
+        ),
+    )
+    parser.add_argument(
+        "--renumber",
+        action="store_true",
+        help=(
+            "Recompute names for every manhole except --anchor-oids. "
+            "Existing names are overwritten, so an automatic backup is made"
+        ),
+    )
+    parser.add_argument(
+        "--anchor-oids",
+        default="",
+        metavar="OID[,OID...]",
+        help="Comma-separated OIDs kept unchanged by --renumber (e.g. 56,57)",
     )
     parser.add_argument(
         "--apply",
@@ -858,6 +937,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--mains-tolerance must be a positive number")
     if args.start_oid is not None and args.order != "network":
         parser.error("--start-oid requires --order network")
+    if args.disconnected_last and args.order != "network":
+        parser.error("--disconnected-last requires --order network")
+    if args.nc_suffix and args.order != "network":
+        parser.error("--nc-suffix requires --order network")
+    args.anchor_oid_set: set[int] = set()
+    if args.anchor_oids:
+        try:
+            args.anchor_oid_set = {
+                int(part) for part in args.anchor_oids.split(",") if part.strip()
+            }
+        except ValueError:
+            parser.error("--anchor-oids must be a comma-separated list of integers")
+    if args.renumber and not args.anchor_oid_set:
+        parser.error("--renumber requires --anchor-oids (for example 56,57)")
+    if args.anchor_oid_set and not args.renumber:
+        parser.error("--anchor-oids requires --renumber")
     return args
 
 
@@ -899,6 +994,20 @@ def main(argv: list[str] | None = None) -> int:
 
     missing = [p for p in points if is_missing(p.name)]
     already_named = [p for p in points if not is_missing(p.name)]
+    if args.renumber:
+        known_oids = {p.oid for p in points}
+        unknown = args.anchor_oid_set - known_oids
+        if unknown:
+            print(
+                f"error: --anchor-oids not found in {args.feature_class}: "
+                f"{sorted(unknown)}",
+                file=sys.stderr,
+            )
+            return 2
+        already_named = [p for p in points if p.oid in args.anchor_oid_set]
+        assignable = [p for p in points if p.oid not in args.anchor_oid_set]
+    else:
+        assignable = missing
 
     mains_fc = None
     mains = []
@@ -922,23 +1031,13 @@ def main(argv: list[str] | None = None) -> int:
                 return report_error("reading the sewer mains", exc)
             mains_parts = [vertices for _, parts in mains for vertices in parts]
 
-    used = existing_numbers(points, args.prefix)
-    named_oids = {p.oid for p in already_named}
-    if args.start_oid is not None and missing:
-        if args.start_oid not in {p.oid for p in points}:
-            print(
-                f"error: --start-oid {args.start_oid} is not a manhole in "
-                f"{args.feature_class}",
-                file=sys.stderr,
-            )
-            return 2
-        if args.start_oid in named_oids:
-            print(
-                f"error: --start-oid {args.start_oid} already has a name "
-                f"({next(p.name for p in already_named if p.oid == args.start_oid)!r})",
-                file=sys.stderr,
-            )
-            return 2
+    used = existing_numbers(already_named if args.renumber else points, args.prefix)
+    named_oids = (
+        set(args.anchor_oid_set) if args.renumber else {p.oid for p in already_named}
+    )
+    connected_oids: set[int] = set()
+    start_oid: int | None = None
+    start_note = ""
     if args.order == "network":
         graph = build_main_graph(points, mains, args.mains_tolerance)
         if not any(graph.values()):
@@ -948,12 +1047,80 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        ordered = order_network(points, named_oids, graph, args.start_oid)
+        for component in connected_components(graph):
+            if any(oid in named_oids for oid in component):
+                connected_oids.update(component)
+
+        if args.start_oid is not None and assignable:
+            text = str(args.start_oid).strip()
+            if text.lower() == "farthest":
+                if not named_oids:
+                    print(
+                        "error: --start-oid farthest needs at least one "
+                        "existing name to act as the sink",
+                        file=sys.stderr,
+                    )
+                    return 2
+                distances = network_distances(graph, named_oids)
+                infinity = float("inf")
+                candidates = [p.oid for p in assignable if distances[p.oid] < infinity]
+                if not candidates:
+                    print(
+                        "error: no unnamed manhole is connected to the named "
+                        "network",
+                        file=sys.stderr,
+                    )
+                    return 2
+                start_oid = max(candidates, key=lambda oid: (distances[oid], -oid))
+                start_note = (
+                    f"farthest from the sink = OID {start_oid} "
+                    f"({distances[start_oid]:.0f} {unit_name or 'units'})"
+                )
+            else:
+                try:
+                    start_oid = int(text)
+                except ValueError:
+                    print(
+                        f"error: --start-oid must be an OID or 'farthest', "
+                        f"not {args.start_oid!r}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                if start_oid not in {p.oid for p in points}:
+                    print(
+                        f"error: --start-oid {start_oid} is not a manhole in "
+                        f"{args.feature_class}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                if start_oid in named_oids:
+                    print(
+                        f"error: --start-oid {start_oid} already has a name "
+                        f"({next(p.name for p in already_named if p.oid == start_oid)!r})",
+                        file=sys.stderr,
+                    )
+                    return 2
+                start_note = f"OID {start_oid}"
+        try:
+            ordered = order_network(
+                points,
+                named_oids,
+                graph,
+                start_oid,
+                args.disconnected_last,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     elif args.order == "east":
-        ordered = order_east(missing)
+        ordered = order_east(assignable)
     else:
-        ordered = order_missing(missing, args.row_height)
+        ordered = order_missing(assignable, args.row_height)
     assignments = build_assignments(ordered, used, args.prefix, args.digits)
+    if args.order == "network" and args.nc_suffix:
+        for assignment in assignments:
+            if assignment.point.oid not in connected_oids:
+                assignment.proposed += args.nc_suffix
 
     row_numbers = {row for _, row in ordered}
     pass_word = {"rows": "Rows", "east": "Passes", "network": "Groups"}[args.order]
@@ -963,6 +1130,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Spatial ref   : {sr_name}")
     print(f"Linear unit   : {unit_name} (used by --row-height)")
     print(f"Order         : {args.order}")
+    if start_note:
+        print(f"Start         : {start_note}")
     if args.order == "rows":
         print(f"Row height    : {args.row_height:g} {unit_name}")
     if mains_fc:
@@ -971,13 +1140,17 @@ def main(argv: list[str] | None = None) -> int:
             f"({len(mains)} features, tolerance {args.mains_tolerance:g} ft)"
         )
     print(
-        f"Points        : {len(points)} examined, {len(missing)} missing, "
-        f"{len(already_named)} already named"
+        f"Points        : {len(points)} examined, {len(assignable)} "
+        f"{'to renumber' if args.renumber else 'missing'}, "
+        f"{len(already_named)} {'anchors' if args.renumber else 'already named'}"
     )
     print(f"{pass_word:<13} : {len(row_numbers)}")
     print(f"Numbers in use: {sorted(used)}")
     if args.order == "network" and assignments and already_named:
-        last = assignments[-1]
+        connected_assignments = [
+            a for a in assignments if a.point.oid in connected_oids
+        ] or assignments
+        last = connected_assignments[-1]
         nearest = min(
             already_named,
             key=lambda n: math.hypot(last.point.x - n.x, last.point.y - n.y),
@@ -1056,7 +1229,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.apply:
         if not assignments:
             print()
-            print("No missing names; nothing to apply. (Idempotent re-run.)")
+            print("No names to assign; nothing to apply. (Idempotent re-run.)")
         else:
             print()
             if not args.no_backup:
@@ -1072,7 +1245,10 @@ def main(argv: list[str] | None = None) -> int:
                     return 2
             try:
                 written, skipped = apply_assignments(
-                    args.feature_class, args.field, assignments
+                    args.feature_class,
+                    args.field,
+                    assignments,
+                    force=args.renumber,
                 )
             except (RuntimeError, OSError) as exc:
                 return report_error("updating names", exc)
@@ -1084,7 +1260,8 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print("Summary")
     print(f"  examined      : {len(points)}")
-    print(f"  missing       : {len(missing)}")
+    summary_label = "to renumber" if args.renumber else "missing"
+    print(f"  {summary_label:<13} : {len(assignable)}")
     print(f"  already named : {len(already_named)}")
     print(f"  assigned      : {written if args.apply else len(assignments)}")
     print(f"  skipped       : {skipped}")

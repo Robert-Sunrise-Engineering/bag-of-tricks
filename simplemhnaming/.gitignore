@@ -11,6 +11,10 @@ network_preview.csv
 network_preview.html
 network87_preview.csv
 network87_preview.html
+farthest_preview.csv
+farthest_preview.html
+renumber_preview.csv
+renumber_preview.html
 
 # Python bytecode from local imports/tests
 __pycache__/

@@ -37,7 +37,11 @@ Options:
 | `--order` | `rows` | `rows` = north-to-south bands; `east` = nearest eastern step; `network` = follow the sewer mains |
 | `--mains FEATURE_CLASS` | auto | Main-line class for `network` order and the HTML overlay; auto-detects `SewerGravityMains` / `SewerMains` |
 | `--mains-tolerance` | `10` | Distance within which a manhole counts as being on a main |
-| `--start-oid OID` | – | With `--order network`, make this manhole `MH-001` |
+| `--start-oid OID` | – | With `--order network`, make this manhole `MH-001`; use `farthest` for the manhole with the greatest network distance from the existing names |
+| `--disconnected-last` | off | With `--order network`, number the connected network first and the off-network components last |
+| `--nc-suffix SUFFIX` | – | Append a suffix to off-network names (for example `NC` → `MH-099NC`) |
+| `--renumber` | off | Recompute names for every manhole except the anchor OIDs (overwrites existing names) |
+| `--anchor-oids OIDs` | – | Comma-separated OIDs preserved by `--renumber`, e.g. `56,57` |
 | `--report CSV` | – | Write the full OID → name mapping |
 | `--html HTML` | – | Write a labeled SVG scatter preview |
 | `--apply` | off | Write the proposed names |
@@ -126,6 +130,28 @@ names. For example:
 
 With the sample data this gives `MH-001` = OID 87 and the opening run
 87 → 88 → 89 → 90 → 91 → 28 → 27 → 26 → 25 → 24.
+
+Use `--start-oid farthest` instead of an OID to let the network pick the start:
+it chooses the unnamed manhole with the greatest network distance from the
+existing names (the sink). With the sample data that is OID 87, 8,674 ft from
+MH-300. Pair it with `--disconnected-last --nc-suffix NC` to match the
+connected-first convention:
+
+```powershell
+& $py .\name_manholes.py "....\scratch.gdb\SewerManholes" `
+  --order network --start-oid farthest --disconnected-last --nc-suffix NC `
+  --report farthest_preview.csv --html farthest_preview.html
+```
+
+To renumber manholes that already have names, add `--renumber` with the OIDs
+to preserve. The tool backs up the geodatabase first, then rewrites every
+other name in one edit session:
+
+```powershell
+& $py .\name_manholes.py "....\scratch.gdb\SewerManholes" `
+  --order network --start-oid farthest --disconnected-last --nc-suffix NC `
+  --renumber --anchor-oids 56,57 --apply
+```
 
 ## Example output
 
