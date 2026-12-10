@@ -10,7 +10,8 @@ The convention:
   the manholes upstream of it, and finish at the sink.
 * Number manholes on the connected main network first.
 * Number manholes that are not connected to the main network last, with an
-  ``NC`` suffix (MH-099NC, MH-100NC, ...).
+  ``NC`` suffix (MH-099NC, MH-100NC, ...), ordered by invert-in where the
+  surveyed elevations say which way is downhill.
 * Never change the anchor manholes (typically MH-300 / MH-301).
 
 Every non-anchor name is recomputed, so this is also a renumbering tool.  The
@@ -42,10 +43,14 @@ from html import escape
 import arcpy
 
 DEFAULT_FIELD = "SSMHNAME"
+DEFAULT_INVERT_FIELD = "INVERT1HIGHELEV"
 DEFAULT_MAINS_TOLERANCE = 10.0
 PREFIX = "MH-"
 DIGITS = 3
 NC_SUFFIX = "NC"
+# Invert-in values at or above this are real surveyed elevations; anything
+# below is one of the bogus (~50 ft) entries and is not used to infer flow.
+SENSICAL_INVERT_MIN = 1000.0
 
 # Messages that mean the geodatabase is probably open in another application.
 LOCK_HINTS = (
@@ -135,6 +140,23 @@ def read_mains(fc: str) -> list[list[list[tuple[float, float]]]]:
     return mains
 
 
+def read_inverts(fc: str, field: str = DEFAULT_INVERT_FIELD) -> dict[int, float | None]:
+    """Read every feature's invert-in elevation by OID."""
+    inverts: dict[int, float | None] = {}
+    with arcpy.da.SearchCursor(fc, ["OID@", field]) as cursor:
+        for oid, value in cursor:
+            inverts[oid] = value
+    return inverts
+
+
+def sensible_invert(invert: dict[int, float | None], oid: int) -> float | None:
+    """The manhole's invert-in when it is in the sensical band, else None."""
+    value = invert.get(oid)
+    if value is None or value < SENSICAL_INVERT_MIN:
+        return None
+    return float(value)
+
+
 def find_companion_mains(fc: str) -> str | None:
     """Look for a conventional gravity-mains feature class beside ``fc``."""
     # arcpy.ListFeatureClasses() returns nothing for a relative workspace, so
@@ -176,7 +198,7 @@ def project_on_line(
         qx, qy = x1 + t * dx, y1 + t * dy
         distance = math.hypot(px - qx, py - qy)
         measure = along + t * segment_len
-        if best is None or distance < best[0]:
+        if distance < best[0]:
             best = (distance, measure)
         along += segment_len
     return best
@@ -222,14 +244,18 @@ def build_main_graph(
                 link(a, b, abs(measure_b - measure_a))
         # A part that closes on itself (A -> B -> C -> A) has no
         # consecutive pair for its final segment, so its last and first
-        # manhole are linked along the remainder of the line.
-        closes = math.dist(vertices[0], vertices[-1]) < 1e-9
+        # manhole are linked along the remainder of the line.  Digitized
+        # rings rarely close to the last decimal, so a seam gap up to the
+        # manhole tolerance still counts as closed; the gap itself is part
+        # of the wrap-around distance.
+        gap = math.dist(vertices[0], vertices[-1])
+        closes = gap <= tolerance
         if closes and len(hits) >= 2 and hits[0][1] != hits[-1][1]:
             part_length = sum(
                 math.dist(start, end) for start, end in zip(vertices, vertices[1:])
             )
             a, b = hits[-1][1], hits[0][1]
-            link(a, b, part_length - hits[-1][0] + hits[0][0])
+            link(a, b, gap + part_length - hits[-1][0] + hits[0][0])
     return graph
 
 
@@ -342,6 +368,103 @@ def order_network(
     for group, component in enumerate(groups, start=1):
         ordered.extend((by_oid[oid], group) for oid in sequence(component))
     return ordered
+
+
+# ---------------------------------------------------------------------------
+# NC groups ranked by invert
+# ---------------------------------------------------------------------------
+
+
+def effective_elevations(
+    component: list[int],
+    graph: dict[int, dict[int, float]],
+    invert: dict[int, float | None],
+) -> dict[int, tuple[float | None, str]]:
+    """Map each manhole to ``(elevation, source)`` within one NC component.
+
+    ``source`` is ``"invert"`` (its own sensible value), ``"neighbours"``
+    (mean of sensible neighbours) or ``"none"`` (no information).  The mean
+    uses only the neighbours' own surveyed values — never values inferred
+    for other manholes — so the result does not depend on visit order.
+    """
+    elev: dict[int, tuple[float | None, str]] = {}
+    for oid in component:
+        value = sensible_invert(invert, oid)
+        elev[oid] = (value, "invert" if value is not None else "none")
+    surveyed = {
+        oid: value for oid, (value, source) in elev.items() if source == "invert"
+    }
+    for oid in component:
+        if elev[oid][1] != "none":
+            continue
+        neighbours = [surveyed[n] for n in graph[oid] if n in surveyed]
+        if neighbours:
+            elev[oid] = (sum(neighbours) / len(neighbours), "neighbours")
+    return elev
+
+
+def nc_sequence(
+    component: list[int],
+    graph: dict[int, dict[int, float]],
+    invert: dict[int, float | None],
+) -> tuple[list[int], dict[int, tuple[float | None, str]]]:
+    """Order one NC component upstream -> downstream: high invert first.
+
+    A component with no sink has no network flow order, so the invert-in
+    gives the flow back where it is sensical: water runs from the high
+    invert to the low one.  Manholes without any elevation information
+    keep their DFS post-order relative to each other and sort after the
+    elevated ones.
+    """
+    root = min(component, key=lambda oid: (-len(graph[oid]), oid))
+    dfs = dfs_postorder(graph, root, set(component))
+    dfs_index = {oid: i for i, oid in enumerate(dfs)}
+    elev = effective_elevations(component, graph, invert)
+
+    def key(oid: int) -> tuple[int, float, int]:
+        value, _source = elev[oid]
+        if value is None:
+            return (1, 0.0, dfs_index[oid])  # unknowns last, DFS order
+        return (0, -value, dfs_index[oid])    # high invert first
+
+    return sorted(component, key=key), elev
+
+
+def reorder_nc(
+    ordered: list[tuple[Point, int]],
+    distances: dict[int, float],
+    graph: dict[int, dict[int, float]],
+    invert: dict[int, float | None],
+) -> tuple[list[tuple[Point, int]], list[str]]:
+    """Reorder the NC groups of ``ordered`` by invert; return notes.
+
+    Anchor-connected groups (and any group with network distance from the
+    anchors) keep the order ``order_network`` gave them, so the connected
+    numbering never moves.
+    """
+    groups: dict[int, list[Point]] = {}
+    for point, group in ordered:
+        groups.setdefault(group, []).append(point)
+
+    notes: list[str] = []
+    rebuilt: list[tuple[Point, int]] = []
+    for group in sorted(groups):
+        points = groups[group]
+        if not all(math.isinf(distances[p.oid]) for p in points):
+            rebuilt.extend((p, group) for p in points)
+            continue
+        component = [p.oid for p in points]
+        sequence, elev = nc_sequence(component, graph, invert)
+        by_oid = {p.oid: p for p in points}
+        rebuilt.extend((by_oid[oid], group) for oid in sequence)
+
+        steps = []
+        for oid in sequence:
+            value, source = elev[oid]
+            shown = "n/a" if value is None else f"{value:.2f}"
+            steps.append(f"OID {oid} ({shown}{' ' + source if source != 'invert' else ''})")
+        notes.append(f"NC group {group}: " + " -> ".join(steps))
+    return rebuilt, notes
 
 
 # ---------------------------------------------------------------------------
@@ -785,6 +908,13 @@ def main(argv: list[str] | None = None) -> int:
     sr_name, unit_name = describe_units(args.feature_class)
     unit_label = unit_name or "units"
     points = read_points(args.feature_class, args.field)
+    # Optional: where the invert-in field exists it gives NC groups a flow
+    # order; without it they keep the DFS order.
+    invert: dict[int, float | None] = (
+        read_inverts(args.feature_class, DEFAULT_INVERT_FIELD)
+        if DEFAULT_INVERT_FIELD.lower() in field_names
+        else {}
+    )
 
     known_oids = {p.oid for p in points}
     unknown = args.anchor_oid_set - known_oids
@@ -841,6 +971,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     ordered = order_network(points, args.anchor_oid_set, graph, start_oid, distances)
+    ordered, nc_notes = reorder_nc(ordered, distances, graph, invert)
     assignments = build_assignments(ordered, existing_numbers(anchors))
     # A manhole with no network distance from the anchors is outside every
     # anchor-connected network.
@@ -864,6 +995,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"Groups        : {len(groups)}")
     print(f"Numbers in use: {sorted(existing_numbers(anchors))}")
+
+    if nc_notes:
+        print()
+        print("NC groups ordered by invert-in (high -> low):")
+        for note in nc_notes:
+            print(f"  {note}")
 
     for index, (_group, last, nearest, gap) in enumerate(
         roll_ends(assignments, anchors, graph)
@@ -891,6 +1028,21 @@ def main(argv: list[str] | None = None) -> int:
             f"{p.x:>16.1f}  {p.y:>16.1f}  {assignment.group:>4}"
         )
     print("-" * len(header))
+
+    nc_changes = [
+        a for a in assignments
+        if a.proposed != a.point.label and math.isinf(distances[a.point.oid])
+    ]
+    if nc_changes:
+        print()
+        print("NC renames:")
+        for a in nc_changes:
+            value = sensible_invert(invert, a.point.oid)
+            shown = "n/a" if value is None else f"{value:.2f}"
+            print(
+                f"  OID {a.point.oid:>4}  {a.point.label} -> {a.proposed}  "
+                f"(invert-in {shown})"
+            )
 
     print()
     print("Anchors (unchanged):")

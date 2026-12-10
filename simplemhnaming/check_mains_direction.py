@@ -16,6 +16,8 @@ The validated flow direction of a pair comes from:
 Where the two sources disagree, the pipe is flagged separately — the known
 exception is the MH-098 / MH-096 pair, where the invert runs 0.36 ft against
 the pipe direction.
+
+Exits 1 when any main is REVERSED, 0 otherwise.
 """
 
 from __future__ import annotations
@@ -87,10 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     points = nm.read_points(args.feature_class, "SSMHNAME")
-    invert: dict[int, float | None] = {}
-    with arcpy.da.SearchCursor(args.feature_class, ["OID@", "INVERT1HIGHELEV"]) as cursor:
-        for oid, value in cursor:
-            invert[oid] = value
+    invert = nm.read_inverts(args.feature_class, nm.DEFAULT_INVERT_FIELD)
 
     mains_fc = args.mains or nm.find_companion_mains(args.feature_class)
     if not mains_fc or not arcpy.Exists(mains_fc):
@@ -104,10 +103,7 @@ def main(argv: list[str] | None = None) -> int:
     name_of = {p.oid: p.label or f"OID {p.oid}" for p in points}
 
     def sensible(oid: int) -> float | None:
-        v = invert.get(oid)
-        if v is None or v < 1000.0:
-            return None
-        return float(v)
+        return nm.sensible_invert(invert, oid)
 
     def flow_direction(a: int, b: int) -> tuple[int, int, str] | None:
         """Return (upstream, downstream, source) for the pair, or None."""
@@ -132,18 +128,20 @@ def main(argv: list[str] | None = None) -> int:
     for oid, fid, parts in mains:
         part_rows = []
         for part_index, vertices in enumerate(parts):
+            # Only project manholes whose X/Y falls in the part's bounding box
+            # (plus tolerance), as build_main_graph does.
+            min_x = min(v[0] for v in vertices) - args.mains_tolerance
+            max_x = max(v[0] for v in vertices) + args.mains_tolerance
+            min_y = min(v[1] for v in vertices) - args.mains_tolerance
+            max_y = max(v[1] for v in vertices) + args.mains_tolerance
             hits = []
-            for x, y, hit_oid in ((p.x, p.y, p.oid) for p in points):
-                distance, measure = nm.project_on_line(x, y, vertices)
+            for point in points:
+                if not (min_x <= point.x <= max_x and min_y <= point.y <= max_y):
+                    continue
+                distance, measure = nm.project_on_line(point.x, point.y, vertices)
                 if distance <= args.mains_tolerance:
-                    hits.append((measure, hit_oid, distance))
-            hits.sort()
-            # one entry per manhole (a manhole can project twice on a loop)
-            dedup: dict[int, tuple[float, float]] = {}
-            for measure, hit_oid, distance in hits:
-                if hit_oid not in dedup or distance < dedup[hit_oid][1]:
-                    dedup[hit_oid] = (measure, distance)
-            ordered = sorted((m, h, d) for h, (m, d) in dedup.items())
+                    hits.append((measure, point.oid, distance))
+            ordered = sorted(hits)  # by measure along the part
 
             if len(ordered) < 2:
                 short += 1
@@ -168,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
             ia, ib = sensible(first), sensible(last)
             if (
                 source == "network"
-                and ia is not None and ib is not None
+                and ia is not None and ib is not None and ia != ib
                 and ((ia > ib) != (upstream == first))
             ):
                 conflicts.append((first, last, ia, ib, oid))
@@ -186,7 +184,6 @@ def main(argv: list[str] | None = None) -> int:
             })
         results.append({"oid": oid, "facilityid": fid, "parts": part_rows})
 
-    checked = forward + reversed_ + unknown
     print(f"Mains         : {len(mains)} features ({mains_fc})")
     print(f"Digitizing    : {forward} forward, {reversed_} REVERSED, "
           f"{unknown} undeterminable, {short} part(s) with <2 manholes")
@@ -204,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     if bad:
         print(f"\nREVERSED mains (digitized end -> start against flow):")
         header = (f"{'OID':>5} {'FACILITYID':<12} {'start-side MH':<14} "
-                  f"{'end-side MH':<14} {'flow':<10} {'source':<8}")
+                  f"{'end-side MH':<14} {'flow':<25} {'source':<8}")
         print(header)
         print("-" * len(header))
         for r in bad:
@@ -212,10 +209,11 @@ def main(argv: list[str] | None = None) -> int:
                 if p["status"] != "REVERSED":
                     continue
                 up, down = p["upstream"], p["downstream"]
+                flow = f"{name_of[up]} -> {name_of[down]}"
                 print(
-                    f"{r['oid']:>5} {str(r['facilityid']):<12} "
+                    f"{r['oid']:>5} {r['facilityid'] or '':<12} "
                     f"{name_of[p['first']]:<14} {name_of[p['last']]:<14} "
-                    f"{name_of[up]} -> {name_of[down]:<10} {p['source']:<8}"
+                    f"{flow:<25} {p['source']:<8}"
                 )
 
     undet = [r for r in results if any(p["status"] == "undeterminable" for p in r["parts"])]
@@ -250,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  reversed         : {reversed_}")
     print(f"  undeterminable   : {unknown}")
     print(f"  parts <2 MH      : {short}")
-    return 0
+    return 1 if reversed_ else 0
 
 
 if __name__ == "__main__":

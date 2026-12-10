@@ -1,0 +1,10 @@
+# Geodatabase and generated review artifacts
+scratch.gdb/
+*_backup_*.gdb/
+
+# Generated review artifacts
+*.csv
+farthest_preview.html
+
+# Python bytecode
+__pycache__/

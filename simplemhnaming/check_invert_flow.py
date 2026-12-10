@@ -5,34 +5,30 @@
 For every pair of manholes joined by a main, the flow runs from the upstream
 manhole (lower number / greater network distance from the sink) to the
 downstream one.  Where both ends have a *sensical* invert-in elevation
-(INVERT1HIGHELEV in the ~5,000+ ft band, not the bogus ~50 ft values), the
+(``INVERT1HIGHELEV`` in the ~5,000+ ft band, not the bogus ~50 ft values), the
 upstream invert must be >= the downstream invert.  Anything else is reported.
+
+The names are recomputed exactly as ``name_manholes.py`` proposes them —
+including the invert-ranked NC groups — so what is printed is what ``--apply``
+writes.  Exits 1 when there are violations, 0 otherwise.
 """
 
 from __future__ import annotations
 
 import sys
 
-import arcpy
-
 import name_manholes as nm
 
 FC = r"C:\Users\user\projects\bag-of-tricks\simplemhnaming\scratch.gdb\SewerManholes"
-FIELD = "SSMHNAME"
-INV_FIELD = "INVERT1HIGHELEV"
+FIELD = nm.DEFAULT_FIELD
+INVERT_FIELD = nm.DEFAULT_INVERT_FIELD
 ANCHORS = {56, 57}
-TOLERANCE = 10.0
-# Invert-in values in this band are real surveyed elevations; anything below
-# is one of the bogus (~50 ft) entries and is excluded from the check.
-SENSICAL_MIN = 1000.0
+TOLERANCE = nm.DEFAULT_MAINS_TOLERANCE
 
 
 def main() -> int:
     points = nm.read_points(FC, FIELD)
-    invert: dict[int, float | None] = {}
-    with arcpy.da.SearchCursor(FC, ["OID@", INV_FIELD]) as cursor:
-        for oid, value in cursor:
-            invert[oid] = value
+    invert = nm.read_inverts(FC, INVERT_FIELD)
 
     mains_fc = nm.find_companion_mains(FC)
     mains = nm.read_mains(mains_fc)
@@ -44,6 +40,7 @@ def main() -> int:
     candidates = [p for p in assignable if distances[p.oid] < float("inf")]
     start = max(candidates, key=lambda p: (distances[p.oid], -p.oid))
     ordered = nm.order_network(points, ANCHORS, graph, start.oid, distances)
+    ordered, _nc_notes = nm.reorder_nc(ordered, distances, graph, invert)
     assignments = nm.build_assignments(ordered, nm.existing_numbers(
         [p for p in points if p.oid in ANCHORS]
     ))
@@ -54,20 +51,14 @@ def main() -> int:
     for oid in ANCHORS:
         name_of[oid] = next(p.label for p in points if p.oid == oid)
 
-    def sensible(oid: int) -> float | None:
-        v = invert.get(oid)
-        if v is None or v < SENSICAL_MIN:
-            return None
-        return float(v)
-
-    n_sens = sum(1 for oid in graph if sensible(oid) is not None)
+    n_sens = sum(1 for oid in graph if nm.sensible_invert(invert, oid) is not None)
     n_bogus = sum(
         1 for oid in graph
-        if invert.get(oid) is not None and invert[oid] < SENSICAL_MIN
+        if invert.get(oid) is not None and invert[oid] < nm.SENSICAL_INVERT_MIN
     )
     n_null = sum(1 for oid in graph if invert.get(oid) is None)
     print(f"Manholes: {len(graph)} total | invert-in sensible: {n_sens} | "
-          f"bogus (<{SENSICAL_MIN:g} ft): {n_bogus} | null: {n_null}")
+          f"bogus (<{nm.SENSICAL_INVERT_MIN:g} ft): {n_bogus} | null: {n_null}")
 
     checked = 0
     uncheckable = 0
@@ -77,7 +68,8 @@ def main() -> int:
         for b in neighbours:
             if a >= b:  # each edge once
                 continue
-            ia, ib = sensible(a), sensible(b)
+            ia = nm.sensible_invert(invert, a)
+            ib = nm.sensible_invert(invert, b)
             if ia is None or ib is None:
                 uncheckable += 1
                 continue
@@ -115,19 +107,30 @@ def main() -> int:
                   f"{i_down:>9.2f} {run:>8.1f} {rise:>8.2f}")
 
     # Long-range sanity: does invert-in trend downhill along the roll order?
+    # Only consecutive numbers inside one group that a main actually joins are
+    # compared — the roll interleaves branches, so other consecutive pairs say
+    # nothing about flow, and across a group boundary a rise is expected.
     print("\nSensible invert-in by numbering position (first/last of each run):")
-    seq = [a for a in assignments if sensible(a.point.oid) is not None]
+    seq = [a for a in assignments if nm.sensible_invert(invert, a.point.oid) is not None]
     if seq:
-        vals = [(a.proposed, sensible(a.point.oid)) for a in seq]
-        print(f"  first: {vals[0][0]} = {vals[0][1]:.2f} ft")
-        print(f"  last : {vals[-1][0]} = {vals[-1][1]:.2f} ft")
+        value_of = {a.point.oid: nm.sensible_invert(invert, a.point.oid) for a in seq}
+        print(f"  first: {name_of[seq[0].point.oid]} = {value_of[seq[0].point.oid]:.2f} ft")
+        print(f"  last : {name_of[seq[-1].point.oid]} = {value_of[seq[-1].point.oid]:.2f} ft")
+        pairs = [
+            (a, b) for a, b in zip(seq, seq[1:])
+            if a.group == b.group and b.point.oid in graph[a.point.oid]
+        ]
         rises = sum(
-            1 for (_, v1), (_, v2) in zip(vals, vals[1:]) if v2 > v1 + 0.01
+            1 for a, b in pairs
+            if value_of[b.point.oid] > value_of[a.point.oid] + 0.01
         )
-        print(f"  consecutive numbered pairs that rise downstream: "
-              f"{rises} of {len(vals) - 1}")
-    return 0
+        print(f"  pipe-adjacent consecutive numbers that rise downstream: "
+              f"{rises} of {len(pairs)}")
+    return 1 if violations else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:  # noqa: BLE001 - last-resort clean exit
+        sys.exit(nm.report_error(exc))
