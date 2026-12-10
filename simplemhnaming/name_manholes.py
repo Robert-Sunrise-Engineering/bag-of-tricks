@@ -47,6 +47,7 @@ PREFIX = "MH-"
 DIGITS = 3
 NC_SUFFIX = "NC"
 
+# Messages that mean the geodatabase is probably open in another application.
 LOCK_HINTS = (
     "lock",
     "already in use",
@@ -55,11 +56,6 @@ LOCK_HINTS = (
     "cannot access",
     "failed to open",
 )
-
-# Exception types arcpy raises for the operations used here (locks, missing
-# data, geoprocessing failures).  The entry point still catches `Exception`
-# as a last resort so any surprise failure exits cleanly.
-ARCPY_ERRORS = (RuntimeError, OSError, arcpy.ExecuteError)
 
 
 @dataclass
@@ -70,6 +66,11 @@ class Point:
     name: object  # None or str
     x: float
     y: float
+
+    @property
+    def label(self) -> str:
+        """The current name as text (empty when null)."""
+        return "" if self.name is None else str(self.name)
 
 
 @dataclass
@@ -117,11 +118,11 @@ def read_points(fc: str, field: str) -> list[Point]:
     return points
 
 
-def read_mains(fc: str) -> list[tuple[int, list[list[tuple[float, float]]]]]:
-    """Read polylines as ``(main_oid, [part_vertices, ...])``."""
+def read_mains(fc: str) -> list[list[list[tuple[float, float]]]]:
+    """Read polylines as ``[[part_vertices, ...], ...]``, one list per feature."""
     mains = []
-    with arcpy.da.SearchCursor(fc, ["OID@", "SHAPE@"]) as cursor:
-        for oid, geom in cursor:
+    with arcpy.da.SearchCursor(fc, ["SHAPE@"]) as cursor:
+        for (geom,) in cursor:
             if geom is None:
                 continue
             parts = []
@@ -130,7 +131,7 @@ def read_mains(fc: str) -> list[tuple[int, list[list[tuple[float, float]]]]]:
                 if len(vertices) >= 2:
                     parts.append(vertices)
             if parts:
-                mains.append((oid, parts))
+                mains.append(parts)
     return mains
 
 
@@ -161,7 +162,7 @@ def project_on_line(
     px: float, py: float, vertices: list[tuple[float, float]]
 ) -> tuple[float, float]:
     """Return ``(distance, distance_along)`` from a point to a polyline."""
-    best = None
+    best = (float("inf"), 0.0)
     along = 0.0
     for (x1, y1), (x2, y2) in zip(vertices, vertices[1:]):
         dx, dy = x2 - x1, y2 - y1
@@ -178,12 +179,12 @@ def project_on_line(
         if best is None or distance < best[0]:
             best = (distance, measure)
         along += segment_len
-    return best if best is not None else (float("inf"), 0.0)
+    return best
 
 
 def build_main_graph(
     points: list[Point],
-    mains: list[tuple[int, list[list[tuple[float, float]]]]],
+    mains_parts: list[list[tuple[float, float]]],
     tolerance: float,
 ) -> dict[int, dict[int, float]]:
     """Connect manholes that are consecutive along the same main.
@@ -196,41 +197,39 @@ def build_main_graph(
     # common case from growing quadratically on larger networks.
     ordered_points = sorted((p.x, p.y, p.oid) for p in points)
     xs = [x for x, _y, _oid in ordered_points]
-    for _main_oid, parts in mains:
-        for vertices in parts:
-            min_x = min(v[0] for v in vertices) - tolerance
-            max_x = max(v[0] for v in vertices) + tolerance
-            min_y = min(v[1] for v in vertices) - tolerance
-            max_y = max(v[1] for v in vertices) + tolerance
-            hits = []
-            for x, y, oid in ordered_points[
-                bisect.bisect_left(xs, min_x) : bisect.bisect_right(xs, max_x)
-            ]:
-                if min_y <= y <= max_y:
-                    distance, measure = project_on_line(x, y, vertices)
-                    if distance <= tolerance:
-                        hits.append((measure, oid))
-            hits.sort()
+    def link(a: int, b: int, weight: float) -> None:
+        if b not in graph[a] or weight < graph[a][b]:
+            graph[a][b] = weight
+            graph[b][a] = weight
 
-            def link(a: int, b: int, weight: float) -> None:
-                if b not in graph[a] or weight < graph[a][b]:
-                    graph[a][b] = weight
-                    graph[b][a] = weight
+    for vertices in mains_parts:
+        min_x = min(v[0] for v in vertices) - tolerance
+        max_x = max(v[0] for v in vertices) + tolerance
+        min_y = min(v[1] for v in vertices) - tolerance
+        max_y = max(v[1] for v in vertices) + tolerance
+        hits = []
+        for x, y, oid in ordered_points[
+            bisect.bisect_left(xs, min_x) : bisect.bisect_right(xs, max_x)
+        ]:
+            if min_y <= y <= max_y:
+                distance, measure = project_on_line(x, y, vertices)
+                if distance <= tolerance:
+                    hits.append((measure, oid))
+        hits.sort()
 
-            for (measure_a, a), (measure_b, b) in zip(hits, hits[1:]):
-                if a != b:
-                    link(a, b, abs(measure_b - measure_a))
-            # A part that closes on itself (A -> B -> C -> A) has no
-            # consecutive pair for its final segment, so its last and first
-            # manhole are linked along the remainder of the line.
-            closes = math.dist(vertices[0], vertices[-1]) < 1e-9
-            if closes and len(hits) >= 2 and hits[0][1] != hits[-1][1]:
-                part_length = sum(
-                    math.dist(start, end)
-                    for start, end in zip(vertices, vertices[1:])
-                )
-                a, b = hits[-1][1], hits[0][1]
-                link(a, b, part_length - hits[-1][0] + hits[0][0])
+        for (measure_a, a), (measure_b, b) in zip(hits, hits[1:]):
+            if a != b:
+                link(a, b, abs(measure_b - measure_a))
+        # A part that closes on itself (A -> B -> C -> A) has no
+        # consecutive pair for its final segment, so its last and first
+        # manhole are linked along the remainder of the line.
+        closes = math.dist(vertices[0], vertices[-1]) < 1e-9
+        if closes and len(hits) >= 2 and hits[0][1] != hits[-1][1]:
+            part_length = sum(
+                math.dist(start, end) for start, end in zip(vertices, vertices[1:])
+            )
+            a, b = hits[-1][1], hits[0][1]
+            link(a, b, part_length - hits[-1][0] + hits[0][0])
     return graph
 
 
@@ -318,43 +317,30 @@ def order_network(
     """
     by_oid = {p.oid: p for p in points}
     components = connected_components(graph)
-
-    def has_anchor(component: list[int]) -> bool:
-        return any(oid in anchor_oids for oid in component)
-
-    def root_of(component: list[int]) -> int:
-        return min(component, key=lambda oid: (-len(graph[oid]), oid))
+    rooted = [c for c in components if not anchor_oids.isdisjoint(c)]
+    outer = [c for c in components if anchor_oids.isdisjoint(c)]
+    rooted.sort(key=lambda c: -len(c))
+    outer.sort(key=min)
 
     def sequence(component: list[int]) -> list[int]:
-        if has_anchor(component):
+        if anchor_oids.isdisjoint(component):
+            order = dfs_postorder(
+                graph, min(component, key=lambda oid: (-len(graph[oid]), oid)),
+                set(component),
+            )
+        else:
             # Distance from the sink decreases downstream, so descending
             # distance is a valid flow order even when mains form loops.
-            return sorted(
-                (oid for oid in component if oid not in anchor_oids),
-                key=lambda oid: (-distances[oid], oid),
-            )
-        ordered = dfs_postorder(graph, root_of(component), set(component))
-        return [oid for oid in ordered if oid not in anchor_oids]
-
-    rooted = [c for c in components if has_anchor(c)]
-    outer = [c for c in components if not has_anchor(c)]
-    rooted.sort(key=lambda c: -len(c))
-    outer.sort(key=lambda c: min(c))
+            order = sorted(component, key=lambda oid: (-distances[oid], oid))
+        return [oid for oid in order if oid not in anchor_oids]
 
     start_component = next(c for c in rooted if start_oid in c)
-    start_index = rooted.index(start_component)
-
-    groups: list[tuple[list[int], int]] = [(sequence(start_component), 1)]
-    for i, component in enumerate(rooted):
-        if i == start_index:
-            continue
-        groups.append((sequence(component), len(groups) + 1))
-    for component in outer:
-        groups.append((sequence(component), len(groups) + 1))
+    groups = [start_component] + [c for c in rooted if c is not start_component]
+    groups.extend(outer)
 
     ordered: list[tuple[Point, int]] = []
-    for group_sequence, group in groups:
-        ordered.extend((by_oid[oid], group) for oid in group_sequence)
+    for group, component in enumerate(groups, start=1):
+        ordered.extend((by_oid[oid], group) for oid in sequence(component))
     return ordered
 
 
@@ -452,7 +438,7 @@ def write_report(
         )
         for assignment in assignments:
             p = assignment.point
-            current = "" if p.name is None else str(p.name)
+            current = p.label
             writer.writerow(
                 [
                     p.oid,
@@ -468,8 +454,8 @@ def write_report(
             writer.writerow(
                 [
                     p.oid,
-                    "" if p.name is None else p.name,
-                    "" if p.name is None else p.name,
+                    p.label,
+                    p.label,
                     "no",
                     f"{p.x:.3f}",
                     f"{p.y:.3f}",
@@ -492,10 +478,6 @@ def write_html(
     start_note: str,
 ) -> None:
     """Write a labeled SVG scatter with the mains drawn underneath."""
-    if not points:
-        print("warning: no points to draw; skipping HTML preview.", file=sys.stderr)
-        return
-
     xs = [p.x for p in points]
     ys = [p.y for p in points]
     for vertices in mains_parts:
@@ -554,7 +536,7 @@ def write_html(
 
     for p in anchors:
         cx, cy = sx(p.x), sy(p.y)
-        label = "" if p.name is None else str(p.name)
+        label = p.label
         parts.append(
             f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4.6" fill="#d97706" '
             f'stroke="#ffffff" stroke-width="1">'
@@ -569,8 +551,8 @@ def write_html(
 
     parts.append("</svg>")
 
-    sr_name, unit_name = units
-    groups = len({a.group for a in assignments})
+    sr_name, unit_label = units
+    groups =len({a.group for a in assignments})
     document = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -595,7 +577,7 @@ def write_html(
 <body>
 <h1>Manhole numbering preview</h1>
 <p class="meta"><code>{escape(fc)}</code> &middot; field <code>{escape(field)}</code>
-&middot; mains within {tolerance:g} {escape(unit_name or "units")}
+&middot; mains within {tolerance:g} {escape(unit_label)}
 &middot; {escape(start_note)} &middot; {escape(sr_name)}</p>
 <ul class="legend">
   <li><span class="swatch" style="background:#1f6fb2"></span>proposed name ({len(assignments)})</li>
@@ -769,9 +751,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def report_error(context: str, exc: BaseException) -> int:
+def report_error(exc: BaseException) -> int:
+    """Print an error, with a hint when it looks like a workspace lock."""
     message = str(exc)
-    print(f"error: {context}: {message}", file=sys.stderr)
+    print(f"error: {message}", file=sys.stderr)
     lowered = message.lower()
     if any(hint in lowered for hint in LOCK_HINTS):
         print(
@@ -791,12 +774,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    try:
-        field_names = {
-            f.name.lower() for f in arcpy.ListFields(args.feature_class)
-        }
-    except ARCPY_ERRORS as exc:
-        return report_error("listing the fields", exc)
+    field_names = {f.name.lower() for f in arcpy.ListFields(args.feature_class)}
     if args.field.lower() not in field_names:
         print(
             f"error: field {args.field!r} not found in {args.feature_class}",
@@ -804,11 +782,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    try:
-        sr_name, unit_name = describe_units(args.feature_class)
-        points = read_points(args.feature_class, args.field)
-    except ARCPY_ERRORS as exc:
-        return report_error("reading the feature class", exc)
+    sr_name, unit_name = describe_units(args.feature_class)
+    unit_label = unit_name or "units"
+    points = read_points(args.feature_class, args.field)
 
     known_oids = {p.oid for p in points}
     unknown = args.anchor_oid_set - known_oids
@@ -823,11 +799,7 @@ def main(argv: list[str] | None = None) -> int:
     anchors = [p for p in points if p.oid in args.anchor_oid_set]
     assignable = [p for p in points if p.oid not in args.anchor_oid_set]
 
-    try:
-        mains_fc = args.mains or find_companion_mains(args.feature_class)
-        mains_exists = bool(mains_fc) and arcpy.Exists(mains_fc)
-    except ARCPY_ERRORS as exc:
-        return report_error("locating the sewer mains", exc)
+    mains_fc = args.mains or find_companion_mains(args.feature_class)
     if not mains_fc:
         print(
             "error: no sewer-main feature class found; pass --mains "
@@ -835,17 +807,14 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if not mains_exists:
+    if not arcpy.Exists(mains_fc):
         print(f"error: mains feature class not found: {mains_fc}", file=sys.stderr)
         return 2
 
-    try:
-        mains = read_mains(mains_fc)
-    except ARCPY_ERRORS as exc:
-        return report_error("reading the sewer mains", exc)
-    mains_parts = [vertices for _, parts in mains for vertices in parts]
+    mains = read_mains(mains_fc)
+    mains_parts = [vertices for parts in mains for vertices in parts]
 
-    graph = build_main_graph(points, mains, args.mains_tolerance)
+    graph = build_main_graph(points, mains_parts, args.mains_tolerance)
     if not any(graph.values()):
         print(
             "error: no manholes were matched to the sewer mains; "
@@ -853,11 +822,6 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-
-    connected_oids: set[int] = set()
-    for component in connected_components(graph):
-        if any(oid in args.anchor_oid_set for oid in component):
-            connected_oids.update(component)
 
     distances = network_distances(graph, args.anchor_oid_set)
     candidates = [
@@ -873,13 +837,15 @@ def main(argv: list[str] | None = None) -> int:
     start_oid = start_point.oid
     start_note = (
         f"start: OID {start_oid} (farthest from the sink, "
-        f"{distances[start_oid]:.0f} {unit_name or 'units'})"
+        f"{distances[start_oid]:.0f} {unit_label})"
     )
 
     ordered = order_network(points, args.anchor_oid_set, graph, start_oid, distances)
     assignments = build_assignments(ordered, existing_numbers(anchors))
+    # A manhole with no network distance from the anchors is outside every
+    # anchor-connected network.
     for assignment in assignments:
-        if assignment.point.oid not in connected_oids:
+        if math.isinf(distances[assignment.point.oid]):
             assignment.proposed += NC_SUFFIX
 
     groups = {assignment.group for assignment in assignments}
@@ -889,8 +855,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Linear unit   : {unit_name}")
     print(
         f"Mains         : {mains_fc} "
-        f"({len(mains)} features, tolerance {args.mains_tolerance:g} "
-        f"{unit_name or 'units'})"
+        f"({len(mains)} features, tolerance {args.mains_tolerance:g} {unit_label})"
     )
     print(f"Start         : {start_note}")
     print(
@@ -899,38 +864,33 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"Groups        : {len(groups)}")
     print(f"Numbers in use: {sorted(existing_numbers(anchors))}")
-    if assignments:
-        for index, (_group, last, nearest, gap) in enumerate(
-            roll_ends(assignments, anchors, graph)
-        ):
-            label = "Roll ends at  :" if index == 0 else "Branch ends at:"
-            anchor_name = nearest.name if nearest.name is not None else "(unnamed)"
-            print(
-                f"{label} {last.proposed} (OID {last.point.oid}, "
-                f"{gap:.0f} {unit_name or 'units'} from {anchor_name})"
-            )
 
-    if assignments:
-        print()
+    for index, (_group, last, nearest, gap) in enumerate(
+        roll_ends(assignments, anchors, graph)
+    ):
+        label = "Roll ends at  :" if index == 0 else "Branch ends at:"
+        anchor_name = nearest.name if nearest.name is not None else "(unnamed)"
         print(
-            "Numbering proposal (dry run)"
-            if not args.apply
-            else "Numbering proposal"
+            f"{label} {last.proposed} (OID {last.point.oid}, "
+            f"{gap:.0f} {unit_label} from {anchor_name})"
         )
-        header = (
-            f"{'OID':>6}  {'Current':<12}  {'Proposed':<12}  "
-            f"{'X':>16}  {'Y':>16}  {'Grp':>4}"
+
+    print()
+    print("Numbering proposal (dry run)" if not args.apply else "Numbering proposal")
+    header = (
+        f"{'OID':>6}  {'Current':<12}  {'Proposed':<12}  "
+        f"{'X':>16}  {'Y':>16}  {'Grp':>4}"
+    )
+    print(header)
+    print("-" * len(header))
+    for assignment in assignments:
+        p = assignment.point
+        current = "(null)" if p.name is None else str(p.name)
+        print(
+            f"{p.oid:>6}  {current:<12.12}  {assignment.proposed:<12}  "
+            f"{p.x:>16.1f}  {p.y:>16.1f}  {assignment.group:>4}"
         )
-        print(header)
-        print("-" * len(header))
-        for assignment in assignments:
-            p = assignment.point
-            current = "(null)" if p.name is None else str(p.name)
-            print(
-                f"{p.oid:>6}  {current:<12.12}  {assignment.proposed:<12}  "
-                f"{p.x:>16.1f}  {p.y:>16.1f}  {assignment.group:>4}"
-            )
-        print("-" * len(header))
+    print("-" * len(header))
 
     print()
     print("Anchors (unchanged):")
@@ -941,15 +901,14 @@ def main(argv: list[str] | None = None) -> int:
         try:
             write_report(args.report, assignments, anchors)
         except OSError as exc:
-            print(f"error: could not write report: {exc}", file=sys.stderr)
-            return 2
+            print(f"warning: could not write report: {exc}", file=sys.stderr)
     if args.html_path:
         try:
             write_html(
                 args.html_path,
                 args.feature_class,
                 args.field,
-                (sr_name, unit_name),
+                (sr_name, unit_label),
                 args.mains_tolerance,
                 points,
                 assignments,
@@ -963,31 +922,20 @@ def main(argv: list[str] | None = None) -> int:
     written = 0
     skipped = 0
     if args.apply:
-        if not assignments:
-            print()
-            print("No names to assign; nothing to apply.")
-        else:
-            print()
-            if not args.no_backup:
-                try:
-                    backup_geodatabase(args.feature_class)
-                except ARCPY_ERRORS as exc:
-                    print(
-                        "error: backup failed, so no names were written. "
-                        "Close anything using the geodatabase and try again.",
-                        file=sys.stderr,
-                    )
-                    print(f"       {exc}", file=sys.stderr)
-                    return 2
+        print()
+        if not args.no_backup:
             try:
-                written, skipped = apply_assignments(
-                    args.feature_class, args.field, assignments
+                backup_geodatabase(args.feature_class)
+            except Exception as exc:  # noqa: BLE001 - nothing has been written
+                print(
+                    "error: backup failed, so no names were written. "
+                    "Close anything using the geodatabase and try again.",
+                    file=sys.stderr,
                 )
-            except ARCPY_ERRORS as exc:
-                return report_error("updating names", exc)
-            print(
-                f"Applied: {written} name(s) written, {skipped} unchanged or missing."
-            )
+                print(f"       {exc}", file=sys.stderr)
+                return 2
+        written, skipped = apply_assignments(args.feature_class, args.field, assignments)
+        print(f"Applied: {written} name(s) written, {skipped} unchanged or missing.")
     else:
         print()
         print("Dry run: no changes written. Re-run with --apply to write names.")
@@ -1006,5 +954,4 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:  # noqa: BLE001 - last-resort clean exit
-        print(f"error: unexpected failure: {exc}", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(report_error(exc))
