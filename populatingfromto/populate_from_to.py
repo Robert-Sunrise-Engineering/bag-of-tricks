@@ -40,7 +40,6 @@ from __future__ import annotations
 import argparse
 import collections
 import csv
-import math
 import os
 import shutil
 import sys
@@ -99,16 +98,6 @@ class Manhole:
 
 
 @dataclass
-class _KDNode:
-    """A node in the 2-D k-d tree used for nearest-manhole lookups."""
-
-    manhole: Manhole
-    axis: int  # 0 splits on x, 1 splits on y
-    left: _KDNode | None
-    right: _KDNode | None
-
-
-@dataclass
 class Main:
     """One gravity main, with raw parts kept in storage order."""
 
@@ -125,8 +114,6 @@ class EndResolution:
 
     status: str  # "matched" | "unmatched" | "ambiguous"
     name: str | None
-    nearest: str | None
-    distance: float | None
 
 
 @dataclass(frozen=True)
@@ -151,10 +138,6 @@ class MainResult:
     from_status: str
     to_status: str
     main_status: str
-    start_nearest: str | None
-    start_dist: float | None
-    end_nearest: str | None
-    end_dist: float | None
     part_count: int
     degenerate: bool
 
@@ -180,72 +163,13 @@ def match_key(x: float, y: float) -> tuple[float, float]:
     return (round(x, MATCH_DECIMALS), round(y, MATCH_DECIMALS))
 
 
-def _build_kd(points: list[Manhole], depth: int = 0) -> _KDNode | None:
-    """Recursively build a balanced 2-D k-d tree over ``points``."""
-    if not points:
-        return None
-    axis = depth % 2
-    points.sort(key=lambda manhole: manhole.x if axis == 0 else manhole.y)
-    mid = len(points) // 2
-    return _KDNode(
-        manhole=points[mid],
-        axis=axis,
-        left=_build_kd(points[:mid], depth + 1),
-        right=_build_kd(points[mid + 1:], depth + 1),
-    )
-
-
-def build_manhole_tree(manholes: list[Manhole]) -> _KDNode | None:
-    """Build a k-d tree over every manhole for nearest-distance lookups.
-
-    Unlike :func:`build_manhole_index` this keeps *unnamed* manholes too:
-    they cannot supply a name but they still count for distance reporting.
-    """
-    return _build_kd(list(manholes), 0)
-
-
-def tree_nearest(
-    root: _KDNode | None, x: float, y: float
-) -> tuple[str | None, float | None]:
-    """Return ``(name, distance)`` of the manhole nearest to ``(x, y)``.
-
-    Visits the near child first and only recurses into the far child when the
-    best-so-far sphere crosses the splitting plane, giving O(log n) on
-    average.  An unnamed nearest manhole still supplies its distance but no
-    name; ``(None, None)`` when the tree is empty.
-    """
-    best_name: str | None = None
-    best_distance: float | None = None
-
-    def visit(node: _KDNode | None) -> None:
-        nonlocal best_name, best_distance
-        if node is None:
-            return
-        manhole = node.manhole
-        distance = math.hypot(x - manhole.x, y - manhole.y)
-        if best_distance is None or distance < best_distance:
-            best_distance = distance
-            best_name = manhole.name or None
-        query_coord = x if node.axis == 0 else y
-        node_coord = manhole.x if node.axis == 0 else manhole.y
-        diff = query_coord - node_coord
-        near = node.left if diff < 0 else node.right
-        far = node.right if diff < 0 else node.left
-        visit(near)
-        if best_distance is None or abs(diff) < best_distance:
-            visit(far)
-
-    visit(root)
-    return best_name, best_distance
-
-
 def build_manhole_index(
     manholes: list[Manhole],
 ) -> dict[tuple[float, float], list[Manhole]]:
     """Index named manholes by their coincidence key.
 
     Unnamed manholes cannot supply a value, so they are left out of the
-    index (they still count for nearest-distance reporting).
+    index.
     """
     index: dict[tuple[float, float], list[Manhole]] = collections.defaultdict(list)
     for manhole in manholes:
@@ -283,23 +207,15 @@ def resolve_end(
     x: float,
     y: float,
     index: dict[tuple[float, float], list[Manhole]],
-    tree: _KDNode | None,
 ) -> EndResolution:
     """Match one endpoint against the manhole index by coincidence key."""
-    nearest_name, nearest_distance = tree_nearest(tree, x, y)
     hits = index.get(match_key(x, y), [])
     if not hits:
-        return EndResolution(
-            "unmatched", None, nearest_name, nearest_distance
-        )
+        return EndResolution("unmatched", None)
     if len(hits) > 1:
         # Stacked points at one key: no single name can be chosen.
-        return EndResolution(
-            "ambiguous", None, nearest_name, nearest_distance
-        )
-    return EndResolution(
-        "matched", hits[0].name, nearest_name, nearest_distance
-    )
+        return EndResolution("ambiguous", None)
+    return EndResolution("matched", hits[0].name)
 
 
 def end_status(resolution: EndResolution, existing: object) -> str:
@@ -354,7 +270,6 @@ def plan_mains(
     good end, and a conflict on ``FROMMH`` never blocks a blank ``TOMH``.
     """
     index = build_manhole_index(manholes)
-    tree = build_manhole_tree(manholes)
     results: list[MainResult] = []
     writes: list[PlannedWrite] = []
 
@@ -374,10 +289,6 @@ def plan_mains(
                     from_status=STATUS_UNMATCHED,
                     to_status=STATUS_UNMATCHED,
                     main_status="unmatched",
-                    start_nearest=None,
-                    start_dist=None,
-                    end_nearest=None,
-                    end_dist=None,
                     part_count=len(main.parts),
                     degenerate=True,
                 )
@@ -385,8 +296,8 @@ def plan_mains(
             continue
 
         (from_x, from_y), (to_x, to_y) = coords
-        from_resolution = resolve_end(from_x, from_y, index, tree)
-        to_resolution = resolve_end(to_x, to_y, index, tree)
+        from_resolution = resolve_end(from_x, from_y, index)
+        to_resolution = resolve_end(to_x, to_y, index)
         from_status = end_status(from_resolution, main.existing_from)
         to_status = end_status(to_resolution, main.existing_to)
 
@@ -410,10 +321,6 @@ def plan_mains(
                 main_status=derive_main_status(
                     from_resolution, to_resolution, from_status, to_status
                 ),
-                start_nearest=from_resolution.nearest,
-                start_dist=from_resolution.distance,
-                end_nearest=to_resolution.nearest,
-                end_dist=to_resolution.distance,
                 part_count=len(main.parts),
                 degenerate=degenerate,
             )
@@ -675,10 +582,6 @@ def _text(value: object) -> str:
     return "" if is_blank(value) else str(value).strip()
 
 
-def _distance(value: float | None) -> str:
-    return "" if value is None else f"{value:.6f}"
-
-
 def write_report(path: str, results: list[MainResult]) -> None:
     """Write the full per-main contract to CSV."""
     with open(path, "w", newline="", encoding="utf-8-sig") as handle:
@@ -694,10 +597,6 @@ def write_report(path: str, results: list[MainResult]) -> None:
                 "FromStatus",
                 "ToStatus",
                 "MainStatus",
-                "StartNearest",
-                "StartDist",
-                "EndNearest",
-                "EndDist",
             ]
         )
         for result in results:
@@ -712,10 +611,6 @@ def write_report(path: str, results: list[MainResult]) -> None:
                     result.from_status,
                     result.to_status,
                     result.main_status,
-                    result.start_nearest or "",
-                    _distance(result.start_dist),
-                    result.end_nearest or "",
-                    _distance(result.end_dist),
                 ]
             )
     print(f"Wrote report: {path}")
@@ -814,29 +709,22 @@ def print_summary(
     )
 
     dangling = [
-        (result.oid, result.facilityid, "FROM", result.start_nearest, result.start_dist)
+        (result.oid, result.facilityid, "FROM")
         for result in results
         if result.from_status in (STATUS_UNMATCHED, STATUS_UNSUPPORTED)
     ] + [
-        (result.oid, result.facilityid, "TO", result.end_nearest, result.end_dist)
+        (result.oid, result.facilityid, "TO")
         for result in results
         if result.to_status in (STATUS_UNMATCHED, STATUS_UNSUPPORTED)
     ]
     if dangling:
         print()
         print("Dangling ends (no manhole at the 6-decimal key):")
-        header = (
-            f"{'OID':>6}  {'FACILITYID':<12}  {'End':<5}  "
-            f"{'Nearest':<12}  {'Dist':>12}"
-        )
+        header = f"{'OID':>6}  {'FACILITYID':<12}  {'End':<5}"
         print(header)
         print("-" * len(header))
-        for oid, facilityid, end, nearest, distance in dangling:
-            print(
-                f"{oid:>6}  {_text(facilityid):<12.12}  {end:<5}  "
-                f"{(nearest or '(none)'):<12.12}  "
-                f"{_distance(distance):>12}"
-            )
+        for oid, facilityid, end in dangling:
+            print(f"{oid:>6}  {_text(facilityid):<12.12}  {end:<5}")
 
     if review_rows:
         print()

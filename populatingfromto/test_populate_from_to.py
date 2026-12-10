@@ -15,9 +15,7 @@ Exits 0 when every check passes, 1 otherwise.
 
 from __future__ import annotations
 
-import math
 import os
-import random
 import sys
 import types
 
@@ -105,7 +103,7 @@ def main() -> int:
     index = pf.build_manhole_index([base])
     results.append(check(
         "endpoint 1e-9 ft off still resolves",
-        pf.resolve_end(1000.0 + 1e-9, 2000.0, index, pf.build_manhole_tree([base])).name == "MH-001",
+        pf.resolve_end(1000.0 + 1e-9, 2000.0, index).name == "MH-001",
     ))
     # The 6-decimal key is the float-noise epsilon.  A 5e-7 ft offset (the
     # order of the observed residual to the rounded key) resolves whenever
@@ -115,21 +113,20 @@ def main() -> int:
     results.append(check(
         "5e-7 ft off still resolves inside the same key",
         pf.resolve_end(
-            1000.0000011, 2000.0, near_key_index, pf.build_manhole_tree([near_key])
+            1000.0000011, 2000.0, near_key_index
         ).name == "MH-001",
     ))
     # Manholes 3.157 ft apart: an endpoint between them is not snapped.
     near = [manhole(1, "MH-A", 0.0, 0.0), manhole(2, "MH-B", 3.157, 0.0)]
     near_index = pf.build_manhole_index(near)
-    near_tree = pf.build_manhole_tree(near)
     results.append(check(
         "3.157 ft apart do not collide (each end resolves to itself)",
-        pf.resolve_end(0.0, 0.0, near_index, near_tree).name == "MH-A"
-        and pf.resolve_end(3.157, 0.0, near_index, near_tree).name == "MH-B",
+        pf.resolve_end(0.0, 0.0, near_index).name == "MH-A"
+        and pf.resolve_end(3.157, 0.0, near_index).name == "MH-B",
     ))
     results.append(check(
         "a midpoint 1.58 ft from both is unmatched, not snapped",
-        pf.resolve_end(1.5785, 0.0, near_index, near_tree).status == "unmatched",
+        pf.resolve_end(1.5785, 0.0, near_index).status == "unmatched",
     ))
 
     # --- (a) per-end partial write --------------------------------------
@@ -236,47 +233,6 @@ def main() -> int:
     results.append(check(
         "a main with no usable vertex is reported, not written",
         writes == [] and results_[0].degenerate is True,
-    ))
-
-    # --- nearest-manhole reporting --------------------------------------
-    name, distance = pf.tree_nearest(near_tree, 0.0, 4.0)
-    results.append(check(
-        "nearest manhole and distance are reported",
-        name == "MH-A" and abs(distance - 4.0) < 1e-9,
-    ))
-
-    # --- k-d tree nearest lookup ----------------------------------------
-    results.append(check(
-        "an empty tree returns no nearest manhole",
-        pf.tree_nearest(None, 0.0, 0.0) == (None, None),
-    ))
-    unnamed = [manhole(1, "", 0.0, 0.0), manhole(2, "MH-FAR", 10.0, 0.0)]
-    name, distance = pf.tree_nearest(pf.build_manhole_tree(unnamed), 0.5, 0.0)
-    results.append(check(
-        "an unnamed nearest manhole reports distance but no name",
-        name is None and abs(distance - 0.5) < 1e-9,
-    ))
-
-    # The tree must agree with a brute-force scan on a random cloud.
-    random.seed(20261210)
-    cloud = [
-        manhole(i, f"MH-{i}", random.uniform(-100.0, 100.0),
-                random.uniform(-100.0, 100.0))
-        for i in range(200)
-    ]
-    cloud_tree = pf.build_manhole_tree(cloud)
-    agree = True
-    for _ in range(50):
-        qx = random.uniform(-150.0, 150.0)
-        qy = random.uniform(-150.0, 150.0)
-        _, got = pf.tree_nearest(cloud_tree, qx, qy)
-        want = min(math.hypot(qx - m.x, qy - m.y) for m in cloud)
-        if got is None or abs(got - want) > 1e-9:
-            agree = False
-            break
-    results.append(check(
-        "k-d tree nearest distance matches a brute-force scan",
-        agree,
     ))
 
     # --- (e) existing-field state accounting -----------------------------

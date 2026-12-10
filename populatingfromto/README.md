@@ -45,11 +45,9 @@ open session must not. A workspace lock is reported with a hint, as exit 2.
 ## Report columns
 
 `OID, FACILITYID, ExistingFrom, ExistingTo, ComputedFrom, ComputedTo,
-FromStatus, ToStatus, MainStatus, StartNearest, StartDist, EndNearest,
-EndDist`
+FromStatus, ToStatus, MainStatus`
 
-Distances are printed at `%.6f` so coincidence noise (~1e-7 ft) is clearly
-separated from real gaps (>= 3 ft). Per-end statuses are `write`, `matches`,
+Per-end statuses are `write`, `matches`,
 `conflict`, `unmatched`, `unsupported` (non-blank value with no manhole at
 the key) and `ambiguous` (stacked manholes). `MainStatus` is `filled`,
 `partial`, `unmatched`, `review`, or `same-both-ends` (a loop digitized back
