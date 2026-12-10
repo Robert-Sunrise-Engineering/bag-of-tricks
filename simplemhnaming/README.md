@@ -56,9 +56,9 @@ work while Pro is open, so a preview with `--report` / `--html` is always safe.
 1. Build a graph from the main lines: every manhole within `--mains-tolerance`
    of a main is attached to it, and consecutive manholes along the same main
    are linked, weighted by distance along the main.
-2. Root each component at its anchor manhole (the highest-degree anchor).
-3. Choose the global start: the unnamed manhole with the greatest shortest-path
-   distance from the anchors.
+2. Choose the global start: the manhole with the greatest shortest-path
+   distance from the anchors. The network holding the start manhole is
+   numbered first, then the other anchor-connected networks by size.
 4. Order each anchor-connected component by descending network distance from
    the sink. The farthest manhole is numbered first and the sink-adjacent
    manhole last, so a junction always receives a higher number than every

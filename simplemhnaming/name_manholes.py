@@ -136,7 +136,9 @@ def read_mains(fc: str) -> list[tuple[int, list[list[tuple[float, float]]]]]:
 
 def find_companion_mains(fc: str) -> str | None:
     """Look for a conventional gravity-mains feature class beside ``fc``."""
-    workspace = arcpy.Describe(fc).path
+    # arcpy.ListFeatureClasses() returns nothing for a relative workspace, so
+    # the path is always made absolute.
+    workspace = os.path.abspath(arcpy.Describe(fc).path)
     previous = arcpy.env.workspace
     try:
         arcpy.env.workspace = workspace
@@ -209,13 +211,26 @@ def build_main_graph(
                     if distance <= tolerance:
                         hits.append((measure, oid))
             hits.sort()
-            for (measure_a, a), (measure_b, b) in zip(hits, hits[1:]):
-                if a == b:
-                    continue
-                weight = abs(measure_b - measure_a)
+
+            def link(a: int, b: int, weight: float) -> None:
                 if b not in graph[a] or weight < graph[a][b]:
                     graph[a][b] = weight
                     graph[b][a] = weight
+
+            for (measure_a, a), (measure_b, b) in zip(hits, hits[1:]):
+                if a != b:
+                    link(a, b, abs(measure_b - measure_a))
+            # A part that closes on itself (A -> B -> C -> A) has no
+            # consecutive pair for its final segment, so its last and first
+            # manhole are linked along the remainder of the line.
+            closes = math.dist(vertices[0], vertices[-1]) < 1e-9
+            if closes and len(hits) >= 2 and hits[0][1] != hits[-1][1]:
+                part_length = sum(
+                    math.dist(start, end)
+                    for start, end in zip(vertices, vertices[1:])
+                )
+                a, b = hits[-1][1], hits[0][1]
+                link(a, b, part_length - hits[-1][0] + hits[0][0])
     return graph
 
 
@@ -381,24 +396,39 @@ def build_assignments(
 def roll_ends(
     assignments: list[Assignment],
     anchors: list[Point],
-    connected_oids: set[int],
+    graph: dict[int, dict[int, float]],
 ) -> list[tuple[int, Assignment, Point, float]]:
     """Return ``(group, last, anchor, gap)`` for each anchor-connected roll.
 
     ``assignments`` are already in roll order, so the final assignment of
     each group is where that group's numbering ends — the manhole beside the
-    sink.  One entry is returned per anchor-connected component.
+    sink.  One entry is returned per anchor-connected component, measured to
+    the nearest anchor in the *same* network (a nearby anchor in a separate
+    network is never reported).
     """
+    anchor_oids = {p.oid for p in anchors}
     last_by_group: dict[int, Assignment] = {}
     for assignment in assignments:
         last_by_group[assignment.group] = assignment
     ends: list[tuple[int, Assignment, Point, float]] = []
     for group in sorted(last_by_group):
         last = last_by_group[group]
-        if last.point.oid not in connected_oids:
+        # Anchors reachable from the last manhole of the roll.
+        seen = {last.point.oid}
+        stack = [last.point.oid]
+        found: set[int] = set()
+        while stack:
+            node = stack.pop()
+            if node in anchor_oids:
+                found.add(node)
+            for neighbour in graph[node]:
+                if neighbour not in seen:
+                    seen.add(neighbour)
+                    stack.append(neighbour)
+        if not found:
             continue
         nearest = min(
-            anchors,
+            (n for n in anchors if n.oid in found),
             key=lambda n: math.hypot(last.point.x - n.x, last.point.y - n.y),
         )
         gap = math.hypot(last.point.x - nearest.x, last.point.y - nearest.y)
@@ -618,7 +648,7 @@ def backup_geodatabase(fc: str) -> str | None:
     print(f"Backing up {workspace}")
     print(f"        -> {destination}")
     shutil.copytree(
-        workspace, destination, ignore=shutil.ignore_patterns("*.sr.lock")
+        workspace, destination, ignore=shutil.ignore_patterns("*.lock")
     )
     return destination
 
@@ -626,7 +656,11 @@ def backup_geodatabase(fc: str) -> str | None:
 def apply_assignments(
     fc: str, field: str, assignments: list[Assignment]
 ) -> tuple[int, int]:
-    """Write every proposed name inside an edit session."""
+    """Write every changed name inside an edit session.
+
+    Manholes whose name already equals the proposal are left untouched, so
+    they do not show up as edited.
+    """
     proposed_by_oid = {a.point.oid: a.proposed for a in assignments}
     workspace = arcpy.Describe(fc).path
     written = 0
@@ -641,7 +675,7 @@ def apply_assignments(
         with arcpy.da.UpdateCursor(fc, ["OID@", field]) as cursor:
             for row in cursor:
                 oid, _current = row
-                if oid in proposed_by_oid:
+                if oid in proposed_by_oid and row[1] != proposed_by_oid[oid]:
                     row[1] = proposed_by_oid[oid]
                     cursor.updateRow(row)
                     written += 1
@@ -757,7 +791,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    field_names = {f.name.lower() for f in arcpy.ListFields(args.feature_class)}
+    try:
+        field_names = {
+            f.name.lower() for f in arcpy.ListFields(args.feature_class)
+        }
+    except ARCPY_ERRORS as exc:
+        return report_error("listing the fields", exc)
     if args.field.lower() not in field_names:
         print(
             f"error: field {args.field!r} not found in {args.feature_class}",
@@ -784,7 +823,11 @@ def main(argv: list[str] | None = None) -> int:
     anchors = [p for p in points if p.oid in args.anchor_oid_set]
     assignable = [p for p in points if p.oid not in args.anchor_oid_set]
 
-    mains_fc = args.mains or find_companion_mains(args.feature_class)
+    try:
+        mains_fc = args.mains or find_companion_mains(args.feature_class)
+        mains_exists = bool(mains_fc) and arcpy.Exists(mains_fc)
+    except ARCPY_ERRORS as exc:
+        return report_error("locating the sewer mains", exc)
     if not mains_fc:
         print(
             "error: no sewer-main feature class found; pass --mains "
@@ -792,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if not arcpy.Exists(mains_fc):
+    if not mains_exists:
         print(f"error: mains feature class not found: {mains_fc}", file=sys.stderr)
         return 2
 
@@ -858,7 +901,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Numbers in use: {sorted(existing_numbers(anchors))}")
     if assignments:
         for index, (_group, last, nearest, gap) in enumerate(
-            roll_ends(assignments, anchors, connected_oids)
+            roll_ends(assignments, anchors, graph)
         ):
             label = "Roll ends at  :" if index == 0 else "Branch ends at:"
             anchor_name = nearest.name if nearest.name is not None else "(unnamed)"
@@ -895,7 +938,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  OID {p.oid:>4}  {p.name}")
 
     if args.report:
-        write_report(args.report, assignments, anchors)
+        try:
+            write_report(args.report, assignments, anchors)
+        except OSError as exc:
+            print(f"error: could not write report: {exc}", file=sys.stderr)
+            return 2
     if args.html_path:
         try:
             write_html(
@@ -938,7 +985,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except ARCPY_ERRORS as exc:
                 return report_error("updating names", exc)
-            print(f"Applied: {written} name(s) written, {skipped} skipped.")
+            print(
+                f"Applied: {written} name(s) written, {skipped} unchanged or missing."
+            )
     else:
         print()
         print("Dry run: no changes written. Re-run with --apply to write names.")
