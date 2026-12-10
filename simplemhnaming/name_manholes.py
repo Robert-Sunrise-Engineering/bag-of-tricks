@@ -100,6 +100,41 @@ def order_missing(points: list[Point], row_height: float) -> list[tuple[Point, i
     return ordered
 
 
+def order_east(points: list[Point]) -> list[tuple[Point, int]]:
+    """Order points by walking from each seed to its nearest eastern neighbour.
+
+    The northernmost point starts the first pass.  From there the next point is
+    the closest unvisited manhole strictly to the east (greater X).  When no
+    eastern manhole remains, the pass ends and the next pass starts at the
+    northernmost unvisited point.  Returns ``(point, pass_number)`` pairs.
+    """
+    remaining = sorted(points, key=lambda p: (-p.y, p.x, p.oid))
+    ordered: list[tuple[Point, int]] = []
+    pass_number = 1
+    while remaining:
+        current = remaining.pop(0)  # northernmost point of this pass
+        ordered.append((current, pass_number))
+        while True:
+            east = [p for p in remaining if p.x > current.x]
+            if not east:
+                break
+            # Squared distance is enough for comparison.
+            nxt = min(
+                east,
+                key=lambda p: (
+                    (p.x - current.x) ** 2 + (p.y - current.y) ** 2,
+                    p.x,
+                    p.y,
+                    p.oid,
+                ),
+            )
+            remaining.remove(nxt)
+            ordered.append((nxt, pass_number))
+            current = nxt
+        pass_number += 1
+    return ordered
+
+
 def existing_numbers(points: list[Point], prefix: str) -> set[int]:
     """Integers already used by names matching ``<prefix><digits>``."""
     pattern = re.compile(rf"^{re.escape(prefix)}(\d+)$")
@@ -279,6 +314,8 @@ def write_html(
     points: list[Point],
     assignments: list[Assignment],
     already_named: list[Point],
+    layout_note: str = "",
+    show_bands: bool = True,
 ) -> None:
     """Write a small labeled SVG scatter so numbering can be eyeballed."""
     if not points:
@@ -320,23 +357,24 @@ def write_html(
     rows: dict[int, list[Point]] = {}
     for assignment in assignments:
         rows.setdefault(assignment.row, []).append(assignment.point)
-    for row_number in sorted(rows):
-        band_points = rows[row_number]
-        top = max(p.y for p in band_points)
-        bottom = min(p.y for p in band_points)
-        y_top = sy(top)
-        band_height = max(sy(bottom) - y_top, 1.0)
-        fill = "#eef4fa" if row_number % 2 else "#f8fbfe"
-        parts.append(
-            f'<rect x="{margin - 20:.1f}" y="{y_top:.1f}" '
-            f'width="{width - 2 * margin + 40:.1f}" height="{band_height:.1f}" '
-            f'fill="{fill}"/>'
-        )
-        parts.append(
-            f'<text x="{margin - 26:.1f}" y="{y_top + 11:.1f}" '
-            f'font-family="Segoe UI, sans-serif" font-size="10" '
-            f'fill="#8a97a5" text-anchor="end">row {row_number}</text>'
-        )
+    if show_bands:
+        for row_number in sorted(rows):
+            band_points = rows[row_number]
+            top = max(p.y for p in band_points)
+            bottom = min(p.y for p in band_points)
+            y_top = sy(top)
+            band_height = max(sy(bottom) - y_top, 1.0)
+            fill = "#eef4fa" if row_number % 2 else "#f8fbfe"
+            parts.append(
+                f'<rect x="{margin - 20:.1f}" y="{y_top:.1f}" '
+                f'width="{width - 2 * margin + 40:.1f}" height="{band_height:.1f}" '
+                f'fill="{fill}"/>'
+            )
+            parts.append(
+                f'<text x="{margin - 26:.1f}" y="{y_top + 11:.1f}" '
+                f'font-family="Segoe UI, sans-serif" font-size="10" '
+                f'fill="#8a97a5" text-anchor="end">row {row_number}</text>'
+            )
 
     for assignment in assignments:
         p = assignment.point
@@ -398,7 +436,7 @@ def write_html(
 <body>
 <h1>Manhole naming preview</h1>
 <p class="meta"><code>{escape(fc)}</code> &middot; field <code>{escape(field)}</code>
-&middot; rows anchored every {row_height:g} {escape(unit_name or "units")}
+&middot; {escape(layout_note) if layout_note else f"rows anchored every {row_height:g} {escape(unit_name or 'units')}"}
 &middot; {escape(sr_name)}</p>
 <ul class="legend">
   <li><span class="swatch" style="background:#1f6fb2"></span>proposed name ({missing_count})</li>
@@ -461,6 +499,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Write a labeled SVG scatter preview to HTML",
     )
     parser.add_argument(
+        "--order",
+        choices=("rows", "east"),
+        default="rows",
+        help=(
+            "rows: north-to-south bands, west-to-east inside a band. "
+            "east: each pass starts at the northernmost remaining manhole "
+            "and steps to its nearest unvisited manhole to the east"
+        ),
+    )
+    parser.add_argument(
         "--apply",
         action="store_true",
         help="Write the proposed names (default is a dry run)",
@@ -518,29 +566,40 @@ def main(argv: list[str] | None = None) -> int:
     already_named = [p for p in points if not is_missing(p.name)]
 
     used = existing_numbers(points, args.prefix)
-    ordered = order_missing(missing, args.row_height)
+    if args.order == "east":
+        ordered = order_east(missing)
+    else:
+        ordered = order_missing(missing, args.row_height)
     assignments = build_assignments(ordered, used, args.prefix, args.digits)
 
     row_numbers = {row for _, row in ordered}
+    pass_word = "Passes" if args.order == "east" else "Rows"
 
     print(f"Feature class : {args.feature_class}")
     print(f"Field         : {args.field}")
     print(f"Spatial ref   : {sr_name}")
     print(f"Linear unit   : {unit_name} (used by --row-height)")
-    print(f"Row height    : {args.row_height:g} {unit_name}")
+    print(f"Order         : {args.order}")
+    if args.order == "rows":
+        print(f"Row height    : {args.row_height:g} {unit_name}")
     print(
         f"Points        : {len(points)} examined, {len(missing)} missing, "
         f"{len(already_named)} already named"
     )
-    print(f"Rows          : {len(row_numbers)}")
+    print(f"{pass_word:<13} : {len(row_numbers)}")
     print(f"Numbers in use: {sorted(used)}")
 
     if assignments:
         print()
-        print("Row-by-row proposal (dry run)" if not args.apply else "Row-by-row proposal")
+        print(
+            "Numbering proposal (dry run)"
+            if not args.apply
+            else "Numbering proposal"
+        )
+        group_word = "Pass" if args.order == "east" else "Row"
         header = (
             f"{'OID':>6}  {'Current':<12}  {'Proposed':<12}  "
-            f"{'X':>16}  {'Y':>16}  {'Row':>4}"
+            f"{'X':>16}  {'Y':>16}  {group_word:>4}"
         )
         print(header)
         print("-" * len(header))
@@ -565,6 +624,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.report:
         write_report(args.report, assignments, already_named)
     if args.html_path:
+        if args.order == "east":
+            layout_note = "nearest eastern step, north-anchored passes"
+        else:
+            layout_note = (
+                f"rows anchored every {args.row_height:g} "
+                f"{unit_name or 'units'}"
+            )
         try:
             write_html(
                 args.html_path,
@@ -575,6 +641,8 @@ def main(argv: list[str] | None = None) -> int:
                 points,
                 assignments,
                 already_named,
+                layout_note=layout_note,
+                show_bands=(args.order == "rows"),
             )
         except OSError as exc:
             print(f"warning: could not write HTML preview: {exc}", file=sys.stderr)

@@ -34,6 +34,7 @@ Options:
 | `--row-height` | `200` | Row (band) height, in the feature class's linear unit |
 | `--prefix` | `MH-` | Prefix before the number |
 | `--digits` | `3` | Zero-pad width (`MH-001`); wider numbers simply widen |
+| `--order` | `rows` | `rows` = north-to-south bands; `east` = nearest eastern step (see below) |
 | `--report CSV` | – | Write the full OID → name mapping |
 | `--html HTML` | – | Write a labeled SVG scatter preview |
 | `--apply` | off | Write the proposed names |
@@ -61,6 +62,23 @@ only tuning knob; raise it to merge sparse outliers into neighbouring rows.
 Numbers already used by existing names matching `<prefix><digits>` (for example
 `MH-300`) are skipped, so a re-run after a partial apply cannot create duplicate
 names. Numbers wider than `--digits` widen automatically instead of overflowing.
+
+### East mode (`--order east`)
+
+`--order east` keeps `MH-001` on the northernmost manhole, then repeatedly
+numbers the nearest unvisited manhole strictly to the east. When a pass reaches
+the eastern edge (no unvisited manhole remains to the east), the next pass
+starts at the northernmost unvisited manhole and sweeps east again. This follows
+the natural eastward run of each group of points instead of cutting fixed
+latitude bands, and typically produces fewer, longer passes than `rows`.
+
+```powershell
+& $py .\name_manholes.py "....\scratch.gdb\SewerManholes" `
+  --order east --report east_preview.csv --html east_preview.html
+```
+
+In east mode the HTML preview omits the latitude bands; the numbered labels show
+the order directly.
 
 ## Example output
 

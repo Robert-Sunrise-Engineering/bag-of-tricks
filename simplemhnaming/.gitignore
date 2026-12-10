@@ -3,8 +3,10 @@ scratch.gdb/
 *_backup_*.gdb/
 
 # Scratch output from name_manholes.py
-preview.csv
-preview.html
+rows_preview.csv
+rows_preview.html
+east_preview.csv
+east_preview.html
 
 # Python bytecode from local imports/tests
 __pycache__/
