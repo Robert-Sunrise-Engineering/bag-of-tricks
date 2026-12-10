@@ -2,8 +2,8 @@
 scratch.gdb/
 *_backup_*.gdb/
 
-# Current mapping preview
-farthest_preview.csv
+# Generated review artifacts
+*.csv
 farthest_preview.html
 
 # Python bytecode
